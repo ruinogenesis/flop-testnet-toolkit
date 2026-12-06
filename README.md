@@ -50,14 +50,15 @@ Every transaction's fee is its weight times the network's **fee level** (`Transa
 | Force-open | 0.0079 FLOP × fee level |
 | Refund after a failed session (`timeout`) | 0.0150 FLOP × fee level |
 
-The level climbs up to about 3% a block while blocks are full and falls up to about 9% a block when they aren't. With one block a second, that makes a sawtooth: on 6 Dec it ran between roughly 100x and 600x, with a dip every minute or two.
+The level climbs up to about 3% a block while blocks are full and falls up to about 9% a block when they aren't. With one block a second, that makes a sawtooth: on 6 Dec it ran between roughly 100x and 600x, with a dip every minute or two. How deep the dips go changes through the day: in one two-hour stretch that afternoon the level never fell below 177x.
 
-Two things follow:
+Three things follow:
 
 - **The fee is set by the block your open lands in, not by the level you saw.** From the bottom of a dip the level typically doubles within 30 seconds. An open started by hand a minute after a low reading pays several times what the reading suggested.
 - **If the escrow plus the fee comes to more than the balance, the open fails and the fee is still charged.** So the escrow has to leave room for the fee at the level the open could land at.
+- **Miners ask for a minimum escrow, and it rises with the fees.** A miner pays about 0.018 FLOP × fee level to settle a session, so its signed offers ask for at least that much. On 6 Dec most listed miners asked 4.5 to 8 FLOP. With one faucet claim in the wallet, that minimum and the fee only fit together when the level is low.
 
-`npm run auto` handles both:
+`npm run auto` handles all three:
 
 ```bash
 npm run auto -- --dry-run   # checks everything now, shows the plan, spends nothing
@@ -67,8 +68,8 @@ npm run auto                # shows the plan, asks for "yes", then watches for u
 What it does:
 
 1. **Reads the fee level once a second** from FLOP's public node, plus the last 3 hours of history, to learn what a dip looks like right now.
-2. **Keeps a miner ready.** It shortlists listed miners, keeps those with a signed offer that fits and at least 9 in 10 recent sessions of that size settled, and proves the best ones live. Then it asks FLOP's own CLI (`session offers`, which needs no wallet) whether the miner has an unused offer. That call is also timed, to estimate how long the CLI takes to get an open into a block.
-3. **Goes on a dip.** When the level is in the lowest 3% of recent readings and not climbing, it starts one session straight away. In the last 3 minutes of the window it takes any level up to `--max-level` (250x by default).
+2. **Keeps a miner ready.** It reads every live signed offer from FLOP's offer feed and keeps the listed miners whose minimum the balance could meet at a deep dip, cheapest first. A miner also needs at least 9 in 10 recent sessions of that size settled and a live proof. Then it asks FLOP's own CLI (`session offers`, which needs no wallet) whether the miner has an unused offer. That call is also timed, to estimate how long the CLI takes to get an open into a block.
+3. **Goes on a dip.** When the level is in the lowest 3% of recent readings and not climbing, it starts one session straight away. If a ready miner's minimum only fits beside the worst-case fee at a lower level than that, it waits for that level instead. It gets less picky as the window runs out, but never goes above `--max-level` (250x by default) or beyond what the balance covers. The plan it prints first says at what level it will go and how often the last 3 hours were that low.
 4. **Sizes the escrow for a late landing.** It keeps back the fee at the level the open could reach if it landed 15 seconds later than expected, plus 0.3 FLOP. What isn't spent stays in the wallet.
 5. **Reports and stops.** It prints when the open landed, at what level, and the fee paid. After any failure that costs FLOP, or any result it doesn't recognise, it stops. Only a failure where the CLI itself says nothing was submitted is retried, on a later dip, with another miner.
 
@@ -98,7 +99,9 @@ The auto-session's decision code was replayed against 13 hours of real fee level
 | 30 | 4 / 29 / 69 min | 2.16 / 3.17 FLOP | 3.82 FLOP |
 | 45 | 21 / 72 / 112 min | 3.01 / 3.57 FLOP | 4.13 FLOP |
 
-The rest of the auto-session was tested against stand-ins for the node, the public pages and the CLI: settling on a dip, no dip, free failures retried on another miner, refunds, an escrow that stays locked, an outdated CLI, a slow CLI, a node that drops out, and a key press of Ctrl+C during a session. Its balance reader was checked against FLOP's public node and its commands against CLI 0.11.0. It has not yet been run from start to finish on the live network; `--dry-run` shows what it would do on yours.
+That was a calm stretch. In the six hours after it the typical level was about 390x and miners asked 4.5 FLOP or more. The same replay over 24 two-hour windows that started in and around the afternoon stretch with almost no dips, with a 4.5 FLOP minimum, waited far longer: typically about an hour and up to two, for an average fee of 1.4 to 2.1 FLOP against about 4.9 FLOP at a random moment. With a 20-second CLI delay, 4 of 24 two-hour windows found no moment at all; every three-hour window found one.
+
+The rest of the auto-session was tested against stand-ins for the node, the public pages and the CLI: settling on a dip, no dip, free failures retried on another miner, refunds, an escrow that stays locked, an outdated CLI, a slow CLI, a node that drops out, and a key press of Ctrl+C during a session. Its balance reader was checked against FLOP's public node and its commands against CLI 0.11.0. It has not yet been run from start to finish on the live network; Its dry run has been run on Windows against the live network. A full session through it has not been run yet.
 
 ## Quick start
 

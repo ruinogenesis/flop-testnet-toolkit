@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.1 (6 Dec 2026)
+
+**Fixed**
+
+- Auto-session: miners' signed offers ask for a minimum escrow, and it rises with the fees (4.5 FLOP or more for most listed miners on 6 Dec). The search only looked at 30 shortlisted miners, for offers at the escrow a typical dip would leave, found none, and had no miner to open with. It now reads the whole offer feed, considers every listed miner whose minimum the balance could meet at a deep dip, cheapest first, and goes at the level where that minimum fits beside the worst-case fee.
+- Auto-session: FLOP's CLI is timed at start-up even when no miner qualifies, so the plan no longer rests on a guessed delay.
+
+**Changed**
+
+- The plan lists each ready miner's minimum and says at what fee level it will go, why, and how often the last 3 hours were that low.
+- Miners paid for a session in the last 30 minutes are checked first, with at most 4 from one operator.
+- README: miners' minimums, and a replay on a harder six hours.
+
 ## 0.3.0 (6 Dec 2026)
 
 **Added**
