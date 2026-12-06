@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0 (6 Dec 2026)
+
+**Added**
+
+- `npm run auto`: waits for the network's fee level to dip, then runs one paid session through a miner's signed offer, and reports when the open landed, at what level, and the fee paid.
+  - The fee is set by the block the open lands in, and the level climbs about 3% a second after each dip, so the start has to come within a second of the dip. The script reads the level once a second and goes when it is in the lowest 3% of the last 3 hours and not climbing.
+  - Before trusting a miner it requires a fitting signed offer, at least 9 in 10 recent sessions of that size settled, a live proof of the miner's key and model, and FLOP's own `session offers` check for an unused offer. That check is timed to estimate the CLI's delay.
+  - The escrow leaves room for the fee at the level a late landing could reach, so a fee spike can't make the open fail.
+  - It runs one session. After any failure that costs FLOP, or any result it doesn't recognise, it stops. `--dry-run` checks everything and spends nothing.
+  - It never reads the password. It starts the same launcher command as a manual session.
+  - Ctrl+C stops it while it is only watching. Once a session has started, the session runs apart from the terminal, so the key press can't cut it off before it settles or refunds.
+- README: measured fees per transaction type and how the fee level moves.
+
+**Changed**
+
+- The scout's BLAKE2b helper takes a digest size, so the auto-session can build the storage key it needs to read a balance.
+
 ## 0.2.3 (5 Dec 2026)
 
 **Changed**

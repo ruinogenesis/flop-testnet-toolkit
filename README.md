@@ -1,6 +1,6 @@
 # FLOP Testnet Toolkit
 
-Security-first command-line scripts for using a wallet on the **FLOP Labs Testnet**, a decentralized network where independent miners sell verified LLM inference. They claim Testnet FLOP from the faucet, find a miner that is serving right now, and run a paid inference session that settles on-chain. Everything goes through FLOP's official CLI and your own wallet file: no AI agent, no API keys, no other services.
+Security-first command-line scripts for using a wallet on the **FLOP Labs Testnet**, a decentralized network where independent miners sell verified LLM inference. They claim Testnet FLOP from the faucet, find a miner that is serving right now, and run a paid inference session that settles on-chain, by hand or by itself at a moment when the network's fees dip. Everything goes through FLOP's official CLI and your own wallet file: no AI agent, no API keys, no other services.
 
 Node.js 22 · FLOP CLI 0.11.0 · no other accounts needed
 
@@ -13,6 +13,8 @@ Node.js 22 · FLOP CLI 0.11.0 · no other accounts needed
 - **A balance check without the password.** It reads only the public address from the wallet file.
 - **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. On a cooldown, it reports the exact time the wallet can claim again.
 - **A live miner scout.** It reads the last 30 minutes of channel activity on FLOPScan and derives each channel's ID (BLAKE2b-256) to match opens with settlements and refunds. It prefers miners settling signed offers of your size and holding a live offer you can use. For force-opens, it judges miners only on force-opens: whether they accepted, settled or refused. It also reads the network's fee level, proves the best endpoints live, then prints a ready command and a backup. It is read-only, needs no packages, and never touches the wallet.
+
+- **A session that opens itself when fees dip.** The fee to open a session follows the network's fee level, which swings several-fold every minute or two. `npm run auto` reads that level once a second and, when it dips, starts one session through a miner's signed offer. It sizes the escrow so that a late landing can't make the open fail, confirms the miner with FLOP's own offer check first, and stops after any failure that costs FLOP. It never reads the password: it starts the same launcher command you would type.
 
 ## How a paid session works
 
@@ -38,6 +40,42 @@ When the network is busy, fees rise, and some miners refuse a session after acce
 
 If anything fails after the channel opens, the CLI reclaims the escrow itself once the channel's lifetime (`--max-duration`, 1,200 seconds by default) has passed, as long as it keeps running.
 
+## Fees, and why the second you start matters
+
+Every transaction's fee is its weight times the network's **fee level** (`TransactionPayment.NextFeeMultiplier`; 1x is normal). Measured on Testnet runtime 1014047 on 6 Dec 2026, from real transactions and the level of the block before each:
+
+| Transaction | Fee |
+|---|---|
+| Open with a signed offer | 0.0111 FLOP × fee level |
+| Force-open | 0.0079 FLOP × fee level |
+| Refund after a failed session (`timeout`) | 0.0150 FLOP × fee level |
+
+The level climbs up to about 3% a block while blocks are full and falls up to about 9% a block when they aren't. With one block a second, that makes a sawtooth: on 6 Dec it ran between roughly 100x and 600x, with a dip every minute or two.
+
+Two things follow:
+
+- **The fee is set by the block your open lands in, not by the level you saw.** From the bottom of a dip the level typically doubles within 30 seconds. An open started by hand a minute after a low reading pays several times what the reading suggested.
+- **If the escrow plus the fee comes to more than the balance, the open fails and the fee is still charged.** So the escrow has to leave room for the fee at the level the open could land at.
+
+`npm run auto` handles both:
+
+```bash
+npm run auto -- --dry-run   # checks everything now, shows the plan, spends nothing
+npm run auto                # shows the plan, asks for "yes", then watches for up to 3 hours
+```
+
+What it does:
+
+1. **Reads the fee level once a second** from FLOP's public node, plus the last 3 hours of history, to learn what a dip looks like right now.
+2. **Keeps a miner ready.** It shortlists listed miners, keeps those with a signed offer that fits and at least 9 in 10 recent sessions of that size settled, and proves the best ones live. Then it asks FLOP's own CLI (`session offers`, which needs no wallet) whether the miner has an unused offer. That call is also timed, to estimate how long the CLI takes to get an open into a block.
+3. **Goes on a dip.** When the level is in the lowest 3% of recent readings and not climbing, it starts one session straight away. In the last 3 minutes of the window it takes any level up to `--max-level` (250x by default).
+4. **Sizes the escrow for a late landing.** It keeps back the fee at the level the open could reach if it landed 15 seconds later than expected, plus 0.3 FLOP. What isn't spent stays in the wallet.
+5. **Reports and stops.** It prints when the open landed, at what level, and the fee paid. After any failure that costs FLOP, or any result it doesn't recognise, it stops. Only a failure where the CLI itself says nothing was submitted is retried, on a later dip, with another miner.
+
+It runs one session and exits. Leave its window open and the computer awake: once it says a session is starting, FLOP's CLI has to keep running to settle or refund it. Everything it prints also goes to `auto.log`.
+
+Options: `--hours N` or `--until HH:MM` for the window, `--max-level`, `--max-flop`, `--min-flop`, `--model`, `--prefer <miner>[,<miner>]`, `--yes`.
+
 ## Tested live on FLOP Testnet
 
 In December 2026:
@@ -51,6 +89,17 @@ In December 2026:
 
 The scout was tested end to end against mocked copies of the public APIs, its channel-ID derivation matches real settled channels on-chain, and its fee-level reader was checked against FLOP's public node.
 
+The auto-session's decision code was replayed against 13 hours of real fee levels, sampled every 5 seconds on 6 Dec 2026: 43 three-hour windows, one starting every 10 minutes, with a balance of one faucet claim plus change. Every window got a session, and what was kept back always covered the fee, including when the CLI took twice as long as estimated.
+
+| Seconds from start to open | Wait for a dip (typical / 9 in 10 / longest) | Open fee (average / highest) | Fee when starting at a random moment |
+|---|---|---|---|
+| 12 | 4 / 29 / 69 min | 1.34 / 1.99 FLOP | 3.66 FLOP |
+| 20 | 4 / 29 / 69 min | 1.70 / 2.41 FLOP | 3.75 FLOP |
+| 30 | 4 / 29 / 69 min | 2.16 / 3.17 FLOP | 3.82 FLOP |
+| 45 | 21 / 72 / 112 min | 3.01 / 3.57 FLOP | 4.13 FLOP |
+
+The rest of the auto-session was tested against stand-ins for the node, the public pages and the CLI: settling on a dip, no dip, free failures retried on another miner, refunds, an escrow that stays locked, an outdated CLI, a slow CLI, a node that drops out, and a key press of Ctrl+C during a session. Its balance reader was checked against FLOP's public node and its commands against CLI 0.11.0. It has not yet been run from start to finish on the live network; `--dry-run` shows what it would do on yours.
+
 ## Quick start
 
 You need Node.js 22 or later.
@@ -61,10 +110,11 @@ cp .env.example .env           # then set your wallet file path and password
 npm run wallet:check           # offline: do the file and password match?
 npm run balance                # your balance and FLOPScan link
 npm run faucet:claim           # once every 24 hours
-npm run scout -- --amount 9.6  # find a miner settling right now
+npm run auto -- --dry-run      # the hands-off way: check everything, spend nothing
+npm run auto                   # one session, opened by itself when fees dip
 ```
 
-Then run the command the scout prints. On Windows PowerShell, use `copy` instead of `cp`, and `npm.cmd` instead of `npm`.
+To do it by hand instead, run `npm run scout -- --amount 6` and then the command it prints. On Windows PowerShell, use `copy` instead of `cp`, and `npm.cmd` instead of `npm`.
 
 ## Commands
 
@@ -74,6 +124,7 @@ Then run the command the scout prints. On Windows PowerShell, use `copy` instead
 | `npm run balance` | Balance and FLOPScan link, without the password | `FLOP_KEYSTORE` |
 | `npm run faucet:claim` | Claims Testnet FLOP; options `--minutes N` (max 720) and `--nonce N` | Wallet settings |
 | `npm run scout` | Ranks miners by recent settled sessions of your size, offers first, checks the best live and prints a command plus a backup; options `--amount`, `--minutes`, `--model`, `--top` | Nothing |
+| `npm run auto` | Waits for a fee dip, then runs one session through a signed offer and reports the result; `--dry-run` checks everything and spends nothing | Wallet settings (the password only reaches FLOP's CLI) |
 | `npm run flop -- …` | FLOP's official CLI, with a clean environment | Nothing |
 | `npm run flop -- --wallet …` | The same, with the wallet attached | Wallet settings |
 
@@ -106,7 +157,7 @@ Everything lives in `.env`. Copy `.env.example` to start.
 - **Check the miner within about 10 minutes of running.** Miners go from healthy to overloaded quickly, and a directory can show a miner as ready while it isn't serving.
 - **Don't trust a directory's minimum escrow.** It can lag far behind what a miner accepts right now. A signed offer's minimum is the miner's current price.
 - **Copy the model name exactly** as the miner's endpoint reports it. The CLI compares it character for character, and only after the escrow is locked.
-- **Keep about 0.35 FLOP spare** for the opening fee and a possible refund transaction. Fees rise when the network is busy.
+- **Leave room for the fee.** An offer open costs about 0.011 FLOP times the fee level of the block it lands in, which can be several times the level you just read. `npm run auto` sizes the escrow for this; by hand, check the level with the scout and keep back at least three times the fee it implies.
 - **Don't press Ctrl+C once a session starts.** The CLI reclaims a failed session's escrow itself, but only while it keeps running.
 
 ## Project structure
@@ -118,12 +169,14 @@ Everything lives in `.env`. Copy `.env.example` to start.
 | `scripts/balance.mjs` | Balance check from the public address |
 | `scripts/claim-faucet.mjs` | Faucet helper |
 | `scripts/scout.mjs` | Read-only live miner scout |
+| `scripts/auto.mjs` | Fee-level watcher that runs one session on a dip |
 
 ## Security notes
 
 - Git ignores `.env`, wallet files and local tool settings. Keep the wallet export in a folder outside the project.
 - Nothing here needs a seed phrase or an API key, and the launcher won't print or export keys.
 - Installs use `--ignore-scripts`, so downloaded packages can't run setup code, and FLOP's CLI is pinned to a tested version.
+- The auto-session reads only the public address from the wallet file. The password goes to FLOP's CLI alone, through the launcher, exactly as in a session you start yourself. Its own requests are read-only, and values taken from public pages are checked for shape before they are passed to the CLI as arguments, never through a shell.
 - The scout and the balance check never read the password. Everything they download is treated as data. The scout's only request to FLOP's node is a read of the fee level; it signs nothing.
 
 ## Status

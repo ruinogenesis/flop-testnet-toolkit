@@ -40,9 +40,10 @@ const SIGMA = [
 ];
 const rotr = (x, n) => ((x >> BigInt(n)) | (x << BigInt(64 - n))) & MASK;
 
-export function blake2b256(bytes) {
+// BLAKE2b with a digest of `size` bytes and no key: 32 for channel IDs, 16 for storage keys.
+export function blake2b(bytes, size = 32) {
   const h = IV.slice();
-  h[0] ^= 0x01010020n; // 32-byte digest, no key
+  h[0] ^= 0x01010000n ^ BigInt(size);
   const blocks = Math.max(1, Math.ceil(bytes.length / 128));
   for (let b = 0; b < blocks; b += 1) {
     const block = new Uint8Array(128);
@@ -82,19 +83,14 @@ export function blake2b256(bytes) {
     }
     for (let i = 0; i < 8; i += 1) h[i] ^= v[i] ^ v[i + 8];
   }
-  const out = new Uint8Array(32);
-  for (let i = 0; i < 4; i += 1) {
-    let word = h[i];
-    for (let k = 0; k < 8; k += 1) {
-      out[i * 8 + k] = Number(word & 0xffn);
-      word >>= 8n;
-    }
-  }
+  const out = new Uint8Array(size);
+  for (let i = 0; i < size; i += 1) out[i] = Number((h[i >> 3] >> BigInt(8 * (i & 7))) & 0xffn);
   return out;
 }
+export const blake2b256 = (bytes) => blake2b(bytes, 32);
 
 export const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-const unhex = (text) => Uint8Array.from(text.replace(/^0x/, "").match(/../g), (pair) => parseInt(pair, 16));
+export const unhex = (text) => Uint8Array.from(text.replace(/^0x/, "").match(/../g), (pair) => parseInt(pair, 16));
 
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 export function ss58PublicKey(address) {
@@ -174,7 +170,7 @@ export async function getJson(url, { tries = 12, init } = {}) {
 
 export const RPC = "wss://testnet.flop.network"; // FLOP's public node
 // Storage key of TransactionPayment.NextFeeMultiplier: twox128("TransactionPayment") + twox128("NextFeeMultiplier")
-const FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc";
+export const FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc";
 // Some miners refuse a session after accepting the channel unless the escrow
 // covers their own fees: about 3.14 FLOP per turn times the fee level, in one
 // case seen in December 2026. Below this, force-opens are risky.
