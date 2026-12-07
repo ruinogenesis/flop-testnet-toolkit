@@ -575,8 +575,9 @@ export async function watch(cfg, deps) {
       }
     }
     // No miner qualified, so the CLI hasn't been timed. Time it on any miner with an offer: the check needs no wallet.
+    // Many miners ask nothing at all, and the CLI refuses a maximum of 0, so ask about the planned amount.
     if (!state.timed && picks.spare) {
-      const check = await deps.cliOffers(picks.spare, picks.spare.minEscrow);
+      const check = await deps.cliOffers(picks.spare, Math.max(picks.spare.minEscrow, amount));
       if (check.code === 0 && Array.isArray(parseJson(check.stdout)?.offers)) {
         state.lag = timedLag(check.seconds);
         state.timed = true;

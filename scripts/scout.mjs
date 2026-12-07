@@ -15,7 +15,9 @@
 import { pathToFileURL } from "node:url";
 
 export const FLOPSCAN = "https://testnet.flopscan.io";
-export const DIRECTORY = "https://flopmesh.com/api/miners"; // community list of miner endpoints
+// Community list of miner endpoints. Since 7 Dec it shows only its own miners unless asked
+// for all of them; the full list includes miners that aren't ready, so readers filter those.
+export const DIRECTORY = "https://flopmesh.com/api/miners?all=1";
 export const OFFERS = "https://mailbox.testnet.flop.network/api/session-offers"; // FLOP's signed offers
 export const GENESIS = "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
 
@@ -378,7 +380,7 @@ async function main() {
   }
   const listed = new Map();
   for (const m of directory) {
-    if (!m?.miner || !/^https:\/\//.test(m.endpoint ?? "")) continue;
+    if (!m?.miner || !/^https:\/\//.test(m.endpoint ?? "") || m.ready === false || m.gasPaused === true) continue;
     if (wantModel && String(m.model).toLowerCase() !== wantModel) continue;
     listed.set(m.miner, m);
   }

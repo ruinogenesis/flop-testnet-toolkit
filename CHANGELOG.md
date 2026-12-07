@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 (7 Dec 2026)
+
+**Fixed**
+
+- Auto-session and scout: the community miner directory now lists only its own operator's miners unless asked for all of them, so the search saw 18 miners from one operator, checked 4 under the per-operator limit, and found none with a good record. Both now ask for the full list and skip miners marked not ready or paused for gas.
+- Auto-session: many miners now ask a minimum escrow of 0, and FLOP's CLI refuses a maximum of 0, so timing the CLI on such a miner failed and the plan fell back to a guessed delay with a larger reserve. The check now asks about the planned amount.
+
 ## 0.3.1 (6 Dec 2026)
 
 **Fixed**
