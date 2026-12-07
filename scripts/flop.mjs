@@ -6,7 +6,8 @@
 //
 // With --wallet, the CLI gets --keystore <FLOP_KEYSTORE> and
 // --password-env FLOP_KEY_PASSWORD. It never receives any other secret from
-// .env, and the password is never printed.
+// .env, and the password is never printed. Only two commands may use the
+// wallet here: "session run" and "faucet request".
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -37,10 +38,47 @@ let args = process.argv.slice(2);
 const useWallet = args.includes("--wallet");
 args = args.filter((arg) => arg !== "--wallet");
 
+// The CLI's own options that can stand before or between the command's words.
+// Those in VALUED take a value.
+const VALUED = ["--network", "--rpc", "--rpc-timeout", "--output"];
+const PLAIN = ["--offline", "--json"];
+// The command's first two words, such as ["session", "run"]. Null if any
+// other option comes before them: then this launcher can't tell.
+function commandOf(list) {
+  const words = [];
+  for (let at = 0; at < list.length && words.length < 2; at += 1) {
+    if (!list[at].startsWith("-")) words.push(list[at]);
+    else if (VALUED.includes(list[at])) at += 1;
+    else if (!PLAIN.includes(list[at]) && !VALUED.includes(list[at].split("=")[0])) return null;
+  }
+  return words;
+}
+const has = (...names) => args.some((arg) => names.includes(arg.split("=")[0]));
+const after = (word) => (args.includes(word) ? args.slice(args.indexOf(word) + 1) : []);
+
 // This launcher is the only way the CLI can get your password, so commands
-// that would copy or print a key are refused here.
-if (/\bkeys\s+(export|import)\b/.test(args.join(" ")) || args.includes("--print-key") || args.includes("--show-secret")) {
+// that would copy or print a key are refused here, with or without --wallet.
+if (after("keys").some((arg) => arg === "export" || arg === "import") || has("--print-key", "--show-secret")) {
   stop("Refused: this launcher does not export, import or print keys.");
+}
+
+// With the wallet attached it runs the two commands these scripts need and
+// nothing else. FLOP's CLI has many more that can sign: making session keys,
+// funding other accounts, building transactions. None of them gets the
+// password from here.
+const WITH_WALLET = [
+  ["session", "run"],
+  ["faucet", "request"],
+];
+if (useWallet) {
+  const command = commandOf(args);
+  if (!command || !WITH_WALLET.some(([first, second]) => command[0] === first && command[1] === second)) {
+    stop(`Refused: with --wallet this launcher only runs ${WITH_WALLET.map((words) => `"${words.join(" ")}"`).join(" and ")}. Other commands run without --wallet.`);
+  }
+  // The launcher names the wallet itself, and it works with that one wallet only.
+  if (has("--keystore", "--password-env", "--signer", "--new-wallet")) {
+    stop("Refused: with --wallet the wallet comes from .env. Leave out --keystore, --password-env, --signer and --new-wallet.");
+  }
 }
 
 // Start from the current environment, minus every name in .env and anything

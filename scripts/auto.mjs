@@ -14,11 +14,13 @@
 //   npm run auto -- --hours 6         watch for longer (at most 24)
 //   npm run auto -- --until 08:30     or until a clock time (24-hour, local)
 //
-//   other options: --max-level 250   never open above this fee level
+//   other options: --max-level 50    never open above this fee level (FLOP's CLI refuses above 50)
 //                  --max-flop 9.6    cap the escrow
 //                  --min-flop 3      smallest escrow worth opening
 //                  --model qwen/qwen3-8b   only miners serving this model
 //                  --prefer <miner>[,<miner>]   try these miners first
+//                  --document 1500   most tokens of document to send along (0 for none, at most 3000)
+//                  --prompt-file notes.txt   send your own text instead of this project's README
 //                  --yes             skip the question at the start
 
 import { spawn } from "node:child_process";
@@ -28,15 +30,104 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
-import { DIRECTORY, FEE_KEY, FLOPSCAN, OFFERS, RPC, blake2b, decodeFixedU128, getJson, hex, infoProof, ss58PublicKey, unhex, units } from "./scout.mjs";
+import {
+  DIRECTORY, ENDPOINT, FEE_KEY, FLOPSCAN, HASH, OFFERS, REPLY_TOKENS, RPC, SHORT_PROMPT, SS58,
+  blake2b, checkProof, clean, decodeFixedU128, getJson, hex, infoProof, plainName, sessionKey, ss58PublicKey, unhex, units,
+} from "./scout.mjs";
 
-// ---------- what the chain charges (measured on Testnet runtime 1014047, 6 Dec 2026) ----------
+// ---------- what the chain charges (measured on Testnet runtime 1014049, 7 Dec 2026) ----------
 
-export const OPEN_FEE = 0.01107; // FLOP to open with a signed offer, per 1x of fee level
-export const REFUND_FEE = 0.01502; // FLOP for the refund after a failed session, per 1x
+export const OPEN_FEE = 0.01214; // FLOP to open with a signed offer, per 1x of fee level
+export const REFUND_FEE = 0.01403; // FLOP for the refund after a failed session, per 1x
+export const CLI_CEILING = 50; // FLOP's CLI refuses to open above this fee level, from runtime 1014049 on
 const RISE = 1.033; // the fee level can grow by at most this factor each second
 const SETTLE_LAG = 8; // seconds a dip usually lasts before the climb starts
-const PROMPT = "Say hello in one short sentence.";
+
+// ---------- what the session asks ----------
+
+// A session sends one prompt and gets one reply. The reply stays short:
+// FLOP's CLI gives it 60 seconds, and a slow miner can need 40 of them for
+// 256 tokens. Reading costs the miner a second or two and is metered like
+// writing, so the session has the model read a document and do one of these
+// tasks with it. The task changes daily.
+const TASKS = [
+  "Summarize the document below in five bullet points, then name its single most important point.",
+  "Write a short FAQ with four questions and answers for someone reading the document below for the first time.",
+  "Explain the document below to a beginner in plain language, in about 150 words.",
+  "List the main risks and caveats the document below describes, most serious first.",
+  "Write a one-paragraph abstract of the document below, then suggest a clearer title for it.",
+  "Pick out the key numbers in the document below and say what each one means.",
+  "Outline the document below as a numbered list, one line for each part.",
+];
+const PROMPT_CHARS = 12_000; // keeps the command line well inside what Windows allows
+const ALWAYS_TOKENS = 300; // a prompt this short is sent whatever is known about the miner
+
+// A cautious count of the tokens a text becomes: one for every 3 plain
+// characters, two for every other character.
+export function tokensIn(text) {
+  let plain = 0;
+  let other = 0;
+  for (const char of text) {
+    if (char.codePointAt(0) < 128) plain += 1;
+    else other += 1;
+  }
+  return Math.ceil(plain / 3) + other * 2;
+}
+
+// A file's text as plain lines: no control characters, no long runs of blank lines.
+export const plainText = (raw) =>
+  String(raw ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, PROMPT_CHARS)
+    .toWellFormed();
+
+// The longest start of `text` that fits in `tokens`, ended at a line or a word where it can be.
+function cutTo(text, tokens) {
+  if (tokensIn(text) <= tokens) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (tokensIn(text.slice(0, middle)) <= tokens) low = middle;
+    else high = middle - 1;
+  }
+  const part = text.slice(0, low);
+  const at = Math.max(part.lastIndexOf("\n"), part.lastIndexOf(" "));
+  return (at > low * 0.8 ? part.slice(0, at) : part).trimEnd().toWellFormed();
+}
+
+// How many tokens of document one turn may carry on this miner. A channel can
+// only settle work as fast as the miner's calibrated rate, `cap` G_n a second,
+// and not at all past its 20 minutes. So the whole turn is kept to what settles
+// within cfg.settleSeconds, a twentieth of that, and its tariff (price times
+// work) to a tenth of the escrow. If any of the figures is unknown: none.
+export function documentRoom({ cap, gnPerToken, price, escrow }, cfg) {
+  const known = [cap, gnPerToken, price, escrow].every((n) => typeof n === "number" && Number.isFinite(n));
+  if (!known || cap <= 0 || gnPerToken <= 0 || price < 0 || escrow <= 0) return 0;
+  const byTime = (cap * cfg.settleSeconds) / gnPerToken;
+  const byTariff = price > 0 ? (escrow * 0.1) / (price * gnPerToken) : Infinity;
+  return Math.max(0, Math.min(cfg.documentTokens, Math.floor(Math.min(byTime, byTariff)) - REPLY_TOKENS - 64));
+}
+
+// The prompt for one session. `source` is { text, own, name }: your own file is
+// sent as it is, cut to the room there is; the README gets one of the tasks in
+// front. With no document, or too little room for one, it asks a short question.
+export function promptFor(room, source, now) {
+  const short = { prompt: SHORT_PROMPT, tokens: tokensIn(SHORT_PROMPT), document: null };
+  if (!source?.text) return short;
+  if (source.own) {
+    const prompt = cutTo(source.text, Math.max(room, ALWAYS_TOKENS));
+    return { prompt, tokens: tokensIn(prompt), document: source.name, whole: prompt.length === source.text.length };
+  }
+  const task = TASKS[Math.floor(now / 86_400_000) % TASKS.length];
+  const text = room >= ALWAYS_TOKENS ? cutTo(source.text, room - tokensIn(task)) : "";
+  if (!text) return short;
+  const prompt = `${task}\n\n${text}`;
+  return { prompt, tokens: tokensIn(prompt), document: source.name, whole: text.length === source.text.length };
+}
 
 // ---------- pure decisions (no network, no clock) ----------
 
@@ -252,11 +343,6 @@ export async function pastLevels(node, head, { hours, every, sleep }) {
 
 // ---------- finding miners (public pages, treated as data) ----------
 
-const SS58 = /^[1-9A-HJ-NP-Za-km-z]{47,48}$/;
-const HASH = /^0x[0-9a-f]{64}$/i;
-// Text from other machines is shown as one line of plain characters.
-const clean = (text, max = 200) => String(text ?? "").replace(/[^\x20-\x7e]+/g, " ").trim().slice(0, max);
-
 async function pooled(items, limit, work) {
   const results = new Array(items.length);
   let next = 0;
@@ -311,17 +397,46 @@ export async function allOffers() {
   return { byMiner, missed };
 }
 
-// Asks the miner's endpoint to prove it is ready, that it holds the miner's
-// key, and which exact model name it serves.
-export async function proves(pick) {
-  const proof = await infoProof(pick.endpoint);
-  const identity = proof?.model_identity ?? {};
-  const slug = identity.requested_slug;
-  const sameKey = String(proof?.account_id ?? "").replace(/^0x/, "").toLowerCase() === hex(ss58PublicKey(pick.miner));
-  if (proof?.ready !== true || !sameKey || typeof slug !== "string" || !/^[\w.\-/:]{1,80}$/.test(slug)) return null;
-  const modelHash = typeof identity.model_hash === "string" ? `0x${identity.model_hash.replace(/^0x/, "").toLowerCase()}` : null;
-  const precision = Number.isInteger(identity.precision) ? identity.precision : null;
-  return { slug, modelHash: modelHash && HASH.test(modelHash) ? modelHash : null, precision };
+// Asks the miner's endpoint for a signed proof and checks it. The proof has
+// to answer a challenge made up here, be signed with one of `keys` (the
+// session keys in the miner's own signed offers), say it is ready, and name
+// the exact model. Returns what it proves, or null.
+export async function proves(pick, keys) {
+  return checkProof(await infoProof(pick.endpoint), pick.miner, keys);
+}
+
+// The session keys a miner's signed offers name.
+const keysOf = (rows) => new Set(rows.map((row) => sessionKey(row?.offer?.enclaveKey)).filter(Boolean));
+// Of some offers, those for the model and precision a pick proved. None at
+// all if one of them names another session key: FLOP's CLI takes whichever
+// offer it finds first, and would then lock the escrow in a channel for a key
+// this endpoint doesn't hold.
+const usable = (rows, pick) => {
+  const same = rows.filter((row) => String(row.offer.modelHash).toLowerCase() === pick.modelHash && Number(row.offer.precision) === pick.precision);
+  return same.every((row) => sessionKey(row.offer.enclaveKey) === pick.enclaveKey) ? same : [];
+};
+
+// What FLOPScan lists for each registered model: its G_n per token and the price of a G_n in FLOP.
+export async function modelRates() {
+  const body = await getJson(`${FLOPSCAN}/api/models`, { tries: 2 });
+  const rates = new Map();
+  for (const m of Array.isArray(body?.models) ? body.models : []) {
+    const hash = String(m?.modelHash ?? "").toLowerCase();
+    const gnPerToken = Number(m?.metadata?.gflopsPerToken);
+    const raw = String(m?.epochPricePerGflop ?? "");
+    if (!HASH.test(hash) || !(gnPerToken >= 1 && gnPerToken <= 100_000) || !/^\d{1,30}$/.test(raw)) continue;
+    rates.set(hash, { gnPerToken, price: Number(BigInt(raw)) / 1e18 });
+  }
+  return rates;
+}
+
+// The lowest calibrated rate, in G_n a second, among a miner's channels of the last hour. 0 if unknown.
+export function capFrom(sessions, now) {
+  const caps = (sessions ?? [])
+    .filter((s) => now - Number(s.openedAt) <= 3_600_000)
+    .map((s) => Number(s.capGflopsPerSec))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return caps.length ? Math.min(...caps) : 0;
 }
 
 const flopOf = (row) => Number(units(row.offer.minEscrow)) / 1e18;
@@ -337,11 +452,12 @@ const ratio = (pick) => pick.record.settled / (pick.record.judged + 1);
 export async function findMiners({ amount, head, wantModel, prefer, keep, now, log }) {
   const body = await getJson(DIRECTORY, { tries: 3 });
   const listed = (Array.isArray(body) ? body : body.miners ?? body.data ?? []).filter(
-    (m) => SS58.test(String(m?.miner)) && /^https:\/\/[\w.\-:]+(\/[\w.\-/]*)?$/.test(String(m.endpoint ?? "")) && m.ready !== false && m.gasPaused !== true,
+    (m) => SS58.test(String(m?.miner)) && ENDPOINT.test(String(m.endpoint ?? "")) && m.ready !== false && m.gasPaused !== true,
   );
   const wanted = listed.filter((m) => !wantModel || String(m.model).toLowerCase() === wantModel);
   const first = new Set([...prefer, ...keep]);
   const feed = await allOffers();
+  const rates = await modelRates().catch(() => new Map()); // without them a session only sends a short prompt
 
   const candidates = [];
   let cheapestAsk = null; // the lowest minimum any listed miner asks, whatever we can afford
@@ -372,38 +488,42 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
       return asked(c) || perOperator.get(operator) <= 4;
     })
     .slice(0, 14);
-  const records = await pooled(checked, 4, async (c) => recordFrom((await getJson(`${FLOPSCAN}/api/miners/${c.m.miner}`, { tries: 5 }))?.work?.recentSessions, c.cheapest * 0.8, amount * 1.1, now()));
+  const records = await pooled(checked, 4, async (c) => {
+    const sessions = (await getJson(`${FLOPSCAN}/api/miners/${c.m.miner}`, { tries: 5 }))?.work?.recentSessions;
+    return { record: recordFrom(sessions, c.cheapest * 0.8, amount * 1.1, now()), cap: capFrom(sessions, now()) };
+  });
 
   const ranked = checked
-    .map((c, i) => ({ ...c, record: records[i] }))
+    .map((c, i) => ({ ...c, record: records[i]?.record, cap: records[i]?.cap ?? 0 }))
     .filter((c) => c.record && goodRecord(c.record))
     .sort((a, b) => asked(b) - asked(a) || half(a.cheapest) - half(b.cheapest) || ratio(b) - ratio(a));
 
   const wellFormed = (offer) => HASH.test(String(offer.modelHash)) && [0, 1, 2, 3, 4, 5].includes(Number(offer.precision));
-  const named = (m) => ({ miner: m.miner, endpoint: String(m.endpoint).replace(/\/+$/, ""), name: String(m.name ?? "?").replace(/[^\w.\- ]/g, "").slice(0, 24) });
+  const named = (m) => ({ miner: m.miner, endpoint: String(m.endpoint).replace(/\/+$/, ""), name: plainName(m.name) });
   const picks = [];
   for (const c of ranked) {
     if (picks.length >= 3) break;
     const pick = named(c.m);
-    const proof = await proves(pick).catch(() => null);
+    // The proof has to be signed with a session key that one of the miner's signed offers names.
+    const keys = keysOf(c.offers);
+    const proof = keys.size ? await proves(pick, keys).catch(() => null) : null;
     if (!proof) continue;
-    // Only offers for the model the endpoint proves it serves, and only well-formed ones.
-    const mine = c.offers.filter(
-      (row) =>
-        wellFormed(row.offer) &&
-        (!proof.modelHash || String(row.offer.modelHash).toLowerCase() === proof.modelHash) &&
-        (proof.precision === null || Number(row.offer.precision) === proof.precision),
-    );
+    // Only well-formed offers for the model the endpoint proved, all naming the session key it proved.
+    const mine = usable(c.offers.filter((row) => wellFormed(row.offer)), proof);
     if (mine.length === 0) continue;
-    const offer = mine[0].offer;
+    const rate = rates.get(proof.modelHash);
     picks.push({
       ...pick,
       slug: proof.slug,
-      modelHash: String(offer.modelHash).toLowerCase(),
-      precision: Number(offer.precision),
+      modelHash: proof.modelHash,
+      precision: proof.precision,
+      enclaveKey: proof.enclaveKey,
       minEscrow: flopOf(mine[0]),
       fitting: mine.length,
       record: c.record,
+      cap: c.cap, // for sizing the document: see documentRoom
+      gnPerToken: rate?.gnPerToken ?? null,
+      price: rate?.price ?? null,
       checkedAt: now(),
       cli: null, // set by the CLI check below
     });
@@ -490,13 +610,13 @@ export function launch(args, { echo, killAfterMs, file = launcher } = {}) {
 const cliOffers = (pick, amount) =>
   launch(["--network", "testnet", "session", "offers", "--miner", pick.miner, "--model-hash", pick.modelHash, "--precision", String(pick.precision), "--max-flop", amount.toFixed(2), "--json"], { killAfterMs: 90_000 });
 
-export const sessionArgs = (pick, amount) => [
+export const sessionArgs = (pick, amount, prompt = SHORT_PROMPT) => [
   "--wallet", "--network", "testnet", "session", "run", "--via", "offer",
   "--miner", pick.miner, "--endpoint", pick.endpoint, "--model", pick.slug,
-  "--max-flop", amount.toFixed(2), "--max-tokens", "256", "--max-duration", "1200",
-  "--prompt", PROMPT, "--json",
+  "--max-flop", amount.toFixed(2), "--max-tokens", String(REPLY_TOKENS), "--max-duration", "1200",
+  "--prompt", prompt, "--json",
 ];
-const runSession = (pick, amount) => launch(sessionArgs(pick, amount), { echo: true });
+const runSession = (pick, amount, prompt) => launch(sessionArgs(pick, amount, prompt), { echo: true });
 
 // ---------- the watcher ----------
 
@@ -564,7 +684,10 @@ export async function watch(cfg, deps) {
       if (/RUNTIME_INCOMPATIBLE/.test(text)) throw Object.assign(new Error("FLOP upgraded the network and this CLI is too old. Update the toolkit, then start again. Nothing was spent."), { fatal: true });
       const answer = parseJson(check.stdout);
       if (check.code === 0 && Array.isArray(answer?.offers)) {
-        pick.cli = answer.offers.length > 0;
+        // FLOP's CLI has checked these offers' signatures and that they are unused, at a finalized
+        // block. They have to name the session key the endpoint proved, every one of them.
+        const signedKeys = answer.offers.map((row) => sessionKey(row?.offer?.enclaveKey)).filter(Boolean);
+        pick.cli = signedKeys.length ? signedKeys.every((key) => key === pick.enclaveKey) : answer.offers.length > 0;
         slowest = Math.max(slowest, check.seconds);
         state.lag = timedLag(slowest);
         state.timed = true;
@@ -594,9 +717,9 @@ export async function watch(cfg, deps) {
   const refreshFresh = async () => {
     state.freshAt = now();
     for (const pick of state.picks.slice(0, 2)) {
-      const [offers, proof] = await Promise.all([fittingOffers(pick.miner, state.planned, headNow()).catch(() => null), proves(pick).catch(() => null)]);
+      const [offers, proof] = await Promise.all([fittingOffers(pick.miner, state.planned, headNow()).catch(() => null), proves(pick, new Set([pick.enclaveKey])).catch(() => null)]);
       if (offers === null) continue; // the offer feed didn't answer; keep the last result
-      const mine = offers.filter((row) => String(row.offer.modelHash).toLowerCase() === pick.modelHash && Number(row.offer.precision) === pick.precision);
+      const mine = usable(offers, pick);
       pick.fitting = mine.length;
       if (mine.length) pick.minEscrow = Number(units(mine[0].offer.minEscrow)) / 1e18;
       pick.checkedAt = proof && proof.slug === pick.slug && mine.length ? now() : 0;
@@ -620,6 +743,46 @@ export async function watch(cfg, deps) {
   // Confirmed by FLOP's CLI in the last full search, and re-proved within the last 90 seconds.
   const readyPicks = () => state.picks.filter((p) => p.fitting > 0 && now() - p.checkedAt <= 90_000 && (state.cooling.get(p.miner) ?? 0) <= now());
   const needOf = (ready) => (ready.length ? Math.min(...ready.map((p) => p.minEscrow)) : 0);
+
+  // Other sessions use up a miner's signed offers within seconds, so the feed
+  // gets one more look just before an open. True or false when it answers
+  // within 4 seconds, null when it doesn't.
+  const stillOffered = async (pick, amount) => {
+    try {
+      const body = await getJson(`${OFFERS}?miner=${pick.miner}&limit=50`, { tries: 1, timeoutMs: 4000 });
+      return usable(fitting(body.data, pick.miner, amount, headNow()), pick).length > 0;
+    } catch {
+      return null;
+    }
+  };
+
+  const promptOf = (pick, amount) => promptFor(documentRoom({ cap: pick.cap, gnPerToken: pick.gnPerToken, price: pick.price, escrow: amount }, cfg), cfg.source, now());
+  const promptNote = (p) => (p.document ? `${p.document === "README.md" ? "a task about this project's README.md" : p.document}${p.whole ? "" : ", cut to fit"}, about ${p.tokens} tokens to read` : "a short question");
+
+  // What FLOPScan shows for the channel an attempt opened. It is found by its
+  // ID when the CLI printed one, else as this wallet's newest channel with
+  // this miner since the attempt began. Null if there is none, undefined if
+  // FLOPScan doesn't answer. With `settled`, it looks again while FLOPScan
+  // still shows the channel as open.
+  const lookUp = async (pick, startedAt, channel, settled = false) => {
+    const id = HASH.test(String(channel ?? "")) ? String(channel).toLowerCase() : null;
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        const body = await getJson(`${FLOPSCAN}/api/compute-channels?agent=${cfg.address}&limit=20`, { tries: 2 });
+        const mine = (Array.isArray(body?.data) ? body.data : [])
+          .filter((c) => HASH.test(String(c?.channelId)) && c.agent === cfg.address && c.miner === pick.miner)
+          .filter((c) => (id ? String(c.channelId).toLowerCase() === id : Number(c.openedAt) >= startedAt - 600_000)) // this PC's clock may be minutes off
+          .sort((a, b) => Number(b.openedAt) - Number(a.openedAt))[0];
+        const found = mine && { channelId: String(mine.channelId).toLowerCase(), status: clean(mine.status, 20) || "unknown", escrow: Number(units(mine.escrow)) / 1e18, gn: Number(units(mine.aggregateGn)) };
+        if (found && (i === 2 || !settled || found.status === "settled")) return found;
+        if (i === 2) return null;
+      } catch {
+        if (i === 2) return undefined;
+      }
+      await sleep(5000); // FLOPScan is a few seconds behind the chain
+    }
+    return undefined;
+  };
 
   // ---- start-up ----
   await refreshHead();
@@ -652,6 +815,7 @@ export async function watch(cfg, deps) {
     `Miner         ${ready.length ? ready.map((p) => `${p.name} (asks ${flop(p.minEscrow)} or more, ${p.record.settled} of ${p.record.judged} recent sessions settled, ${p.slug})`).join("; ") : "none ready yet; it keeps looking"}`,
     `CLI delay     about ${Math.round(lag)} s from start to open${state.timed ? "" : " (a guess: FLOP's CLI could not be timed)"}`,
   ];
+  const firstPrompt = ready[0] ? promptOf(ready[0], planned) : null;
   if (targetNow <= 0) {
     plan.push(`Goes when     never with this balance: ${flop(least)} is the least ${whose}, and the fee has to fit on top of that`);
   } else {
@@ -667,12 +831,14 @@ export async function watch(cfg, deps) {
       `              ${flop(OPEN_FEE * worstLevel(targetNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
       `Escrow        ${flop(planned)} at ${x(targetNow)}, more if the dip is deeper (paid to the miner when the session settles)`,
     );
+    if (firstPrompt) plan.push(`Prompt        ${promptNote(firstPrompt)}, and a reply of up to ${REPLY_TOKENS} tokens`);
   }
+  if (cfg.capped) plan.push(`Note          --max-level is treated as ${CLI_CEILING}: FLOP's CLI refuses to open above that.`);
   plan.push("Limits        ONE session. Signed offers only. It stops after any failed attempt that costs FLOP.", "");
   for (const line of plan) log(line, { plain: true });
 
   if (cfg.dryRun) {
-    if (ready[0] && targetNow > 0) log(`Dry run: at the right moment it would run\n  npm run flop -- ${sessionArgs(ready[0], planned).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`, { plain: true });
+    if (ready[0] && targetNow > 0) log(`Dry run: at the right moment it would run\n  npm run flop -- ${sessionArgs(ready[0], planned, `<the prompt: ${promptNote(firstPrompt)}>`).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`, { plain: true });
     log("Dry run finished. Nothing was spent.");
     return { status: "dry-run", ready: ready.length, lag, timed: state.timed, target: targetNow, planned, times };
   }
@@ -681,6 +847,8 @@ export async function watch(cfg, deps) {
     return { status: "declined" };
   }
   log("Watching. Leave this window open. Ctrl+C stops it; nothing is spent until it says a session is starting.");
+  // The checks above may be minutes old by the time the question is answered.
+  if (state.picks.length && now() - state.freshAt > 20_000) await refreshFresh().catch(() => {});
 
   // ---- the loop: one reading a second ----
   while (now() < cfg.deadline) {
@@ -715,12 +883,25 @@ export async function watch(cfg, deps) {
     if (verdict.go) {
       // Of the ready miners this escrow satisfies: one asked for with --prefer, else the best record.
       const asked = (p) => (cfg.prefer.includes(p.miner) ? 1 : 0);
-      const pick = readyNow.filter((p) => p.minEscrow <= verdict.amount).sort((a, b) => asked(b) - asked(a) || ratio(b) - ratio(a))[0];
+      const fits = readyNow.filter((p) => p.minEscrow <= verdict.amount).sort((a, b) => asked(b) - asked(a) || ratio(b) - ratio(a));
+      let pick = null;
+      for (const candidate of fits.slice(0, 2)) {
+        if ((await stillOffered(candidate, verdict.amount)) === false) {
+          candidate.fitting = 0; // not ready again until the next re-check finds an offer
+          log(`${candidate.name}'s signed offer was taken a moment ago. Nothing was sent.`);
+          continue;
+        }
+        pick = candidate;
+        break;
+      }
       if (pick) {
         const outcome = await attempt(pick, verdict.amount, level);
         if (outcome.done) return outcome;
         await refreshAccount().catch(() => {});
         state.previous = null;
+      } else if (fits.length) {
+        state.previous = null; // the level moved while the feed was read
+        background("busy", refreshFresh);
       } else {
         if (tick - state.noMinerSaidAt > 300_000) {
           state.noMinerSaidAt = tick;
@@ -750,8 +931,9 @@ export async function watch(cfg, deps) {
     // Read alongside the start, not before it: every second before the open lands costs about 3%.
     const fresh = readAccount(node, cfg.address).catch(() => state.account);
     const startedAt = now();
-    const session = deps.runSession(pick, amount);
-    log(`SESSION STARTING at fee level ${x(level)}: ${flop(amount)} to ${pick.name} (${pick.slug}).`);
+    const asking = promptOf(pick, amount);
+    const session = deps.runSession(pick, amount, asking.prompt);
+    log(`SESSION STARTING at fee level ${x(level)}: ${flop(amount)} to ${pick.name} (${pick.slug}), with ${promptNote(asking)}.`);
     log("Do not press Ctrl+C or close this window until it prints the result. That can take 25 minutes if the miner fails.");
     let landed = null; // when our open got into a block, seen as the account's nonce going up
     let lastLevel = level;
@@ -794,8 +976,10 @@ export async function watch(cfg, deps) {
       const fee = spent - amount;
       log(`SETTLED. The ${flop(amount)} session was verified and paid out on-chain. Fee paid: ${flop(Math.max(0, fee))}. Balance now ${flop(after.free)}.`);
       log(`Settle transaction: ${clean(result.settle_tx ?? "?", 80)}`);
+      const done = await lookUp(pick, startedAt, result.channel, true);
+      if (done?.gn > 0) log(`FLOPScan shows ${done.gn.toLocaleString("en-US")} G_n of verified compute for this session.`);
       log(`Check it: ${FLOPSCAN}/account/${cfg.address}`);
-      return { done: true, status: "settled", amount, fee, level, landed, miner: pick.miner };
+      return { done: true, status: "settled", amount, fee, level, landed, miner: pick.miner, gn: done?.gn ?? null };
     }
 
     const message = clean(result?.message ?? run.stderr, 300);
@@ -805,9 +989,11 @@ export async function watch(cfg, deps) {
       return { done: true, status: "stopped", reason: "cli-too-old" };
     }
     // Free to retry only when the CLI itself says it sent nothing, and the chain agrees.
-    if (result?.ok === false && !result.channel && /no channel was submitted|nothing was submitted/i.test(message) && Math.abs(spent) < 1e-6 && after.nonce === before.nonce) {
+    // That includes the CLI refusing to open because the fee level passed its own ceiling.
+    const overCeiling = /refused: chain fee multiplier/i.test(message);
+    if (result?.ok === false && !result.channel && (overCeiling || /no channel was submitted|nothing was submitted/i.test(message)) && Math.abs(spent) < 1e-6 && after.nonce === before.nonce) {
       log(`That attempt sent nothing and cost nothing (${message}).`);
-      state.cooling.set(pick.miner, now() + 600_000);
+      if (!overCeiling) state.cooling.set(pick.miner, now() + 600_000);
       if (state.attempts >= cfg.maxAttempts) {
         log(`Stopping after ${state.attempts} attempts. Nothing was spent.`);
         return { done: true, status: "stopped", reason: "attempts" };
@@ -815,17 +1001,30 @@ export async function watch(cfg, deps) {
       log("Watching for the next dip.");
       return { done: false };
     }
+    // No clear result from the CLI. FLOPScan shows what became of the channel, if one was opened.
+    const seen = await lookUp(pick, startedAt, result?.channel);
+    const channelText = seen ? `channel ${seen.channelId}` : result?.channel ? `channel ${clean(result.channel, 70)}` : "a channel on-chain";
+    if (seen?.status === "settled" && Math.abs(seen.escrow - amount) < 0.011 && spent > amount * 0.9) {
+      const fee = spent - amount;
+      log(`SETTLED on-chain, though the CLI ended without saying so (${code || "no code"}: ${message || `exit ${run.code}`}).`);
+      log(`FLOPScan shows ${channelText} settled: ${flop(seen.escrow)} paid out. Fee paid: ${flop(Math.max(0, fee))}. Balance now ${flop(after.free)}.`);
+      log(`Check it: ${FLOPSCAN}/account/${cfg.address}`);
+      return { done: true, status: "settled", amount, fee, level, landed, miner: pick.miner, gn: seen.gn, seenOn: "flopscan" };
+    }
     log(`The session did NOT settle (${code || "no code"}: ${message || `the CLI ended without a result, exit ${run.code}`}).`);
     const locked = spent > amount * 0.9; // the escrow hasn't come back
+    if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}${seen.status === "open" ? ": the escrow stays locked until the miner settles it or the channel's 20 minutes pass" : ""}.`);
+    else if (seen === null) log("FLOPScan shows no channel opened by this wallet with this miner since the attempt began.");
+    else log("FLOPScan did not answer, so the channel could not be looked up.");
     if (locked) {
-      log(`The escrow of ${flop(amount)} has not come back yet. It is locked in ${result?.channel ? `channel ${clean(result.channel, 70)}` : "a channel on-chain"}, not lost: it returns when the channel is refunded.`);
+      log(`The escrow of ${flop(amount)} has not come back yet. It is locked in ${channelText}, not lost: it returns when the channel is refunded.`);
       log(`Fees so far: about ${flop(Math.max(0, spent - amount))}. Balance now ${flop(after.free)}.`);
     } else {
       log(`${spent > 1e-6 ? `It cost ${flop(spent)} in fees.` : "The balance has not changed."} Balance now ${flop(after.free)}.${result?.channel ? ` Channel ${clean(result.channel, 70)}.` : ""}`);
     }
     if (result?.diagnostics?.recovery?.outcome) log(`The CLI's recovery: ${clean(result.diagnostics.recovery.code, 40)} (${clean(result.diagnostics.recovery.outcome, 20)}).`);
     log("Stopping here so you can look before anything else is spent.");
-    return { done: true, status: "stopped", reason: "failed", spent, locked: Boolean(locked), channel: result?.channel ?? null };
+    return { done: true, status: "stopped", reason: "failed", spent, locked: Boolean(locked), channel: seen?.channelId ?? result?.channel ?? null, seen: seen?.status ?? null };
   }
 }
 
@@ -860,7 +1059,8 @@ export function deadlineFrom(until, hours, now) {
 }
 
 async function main() {
-  if (!existsSync(launcher) || !existsSync(projectFile("node_modules/@flop-labs/cli/dist/cli.js"))) stop("FLOP's CLI is not installed in this project. Run: npm install --ignore-scripts");
+  const installed = ["node_modules/@flop-labs/cli/dist/cli.js", "node_modules/@flop-labs/sdk/package.json"].every((file) => existsSync(projectFile(file)));
+  if (!existsSync(launcher) || !installed) stop("FLOP's CLI is not installed in this project. Run: npm install --ignore-scripts");
   if (typeof WebSocket !== "function") stop("This needs Node.js 22 or newer.");
 
   let settings;
@@ -887,10 +1087,23 @@ async function main() {
   const model = textOption("--model")?.toLowerCase();
   if (model !== undefined && !/^[\w.\-/:]{1,80}$/.test(model)) stop("--model must be a model name such as qwen/qwen3-8b.");
 
+  // The text a session has the model read: your own file, or this project's README.
+  // It goes to the miner that serves the session, so it should hold nothing private.
+  const promptFile = textOption("--prompt-file");
+  let source = null;
+  try {
+    source = { text: plainText(readFileSync(promptFile ?? projectFile("README.md"), "utf8")), own: promptFile !== undefined, name: promptFile !== undefined ? "your prompt file" : "README.md" };
+  } catch (error) {
+    if (promptFile !== undefined) stop(`Could not read the file given to --prompt-file (${error.message}).`);
+  }
+  if (source?.own && !source.text) stop("The file given to --prompt-file is empty.");
+  const maxLevel = numberOption("--max-level", CLI_CEILING, 1, 5000);
+
   const cfg = {
     address,
     deadline,
-    maxLevel: numberOption("--max-level", 250, 1, 5000),
+    maxLevel: Math.min(CLI_CEILING, maxLevel),
+    capped: maxLevel > CLI_CEILING,
     good: 30, // open straight away at or below this
     share: 0.03, // a level in the lowest 3% of recent readings counts as a dip
     patienceMin: 3, // the last minutes, when anything up to maxLevel is taken
@@ -898,6 +1111,9 @@ async function main() {
     minFlop: numberOption("--min-flop", 3, 0.65, 1000),
     maxFlop: numberOption("--max-flop", 1000, 0.65, 1000),
     lookbackHours: 3,
+    source,
+    documentTokens: numberOption("--document", 1500, 0, 3000), // the most tokens of document a session sends
+    settleSeconds: 60, // a session's work has to be settleable within this long: see documentRoom
     maxAttempts: 4,
     beatMs: 300_000,
     model,
@@ -932,10 +1148,10 @@ async function main() {
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
     log,
     cliOffers,
-    runSession: async (pick, amount) => {
+    runSession: async (pick, amount, prompt) => {
       sessionRunning = true;
       try {
-        return await runSession(pick, amount);
+        return await runSession(pick, amount, prompt);
       } finally {
         sessionRunning = false;
       }

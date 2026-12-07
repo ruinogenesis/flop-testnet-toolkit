@@ -10,9 +10,12 @@ node_modules/
 .idea/
 
 # Wallet files belong outside this project. These lines are a second guard.
+# A wallet export is a JSON file under any name, so every JSON file is
+# ignored except the two this project needs.
+*.json
+!package.json
+!package-lock.json
 *.keystore
-*keystore*.json
-wallet*.json
 flop-wallet/
 *.pem
 *.key

@@ -5,8 +5,10 @@
 // can't turn the session down after your escrow is locked. Force-opens are the
 // fallback, and miners are judged on force-opens alone for that.
 //
-// Needs no packages. Reads only public pages and never touches a key, a
-// password or a wallet file. Everything it downloads is treated as data.
+// Reads only public pages and never touches a key, a password or a wallet
+// file. Everything it downloads is treated as data, and every value that goes
+// into the printed command is checked for shape first. The live check verifies
+// each miner's signed proof with FLOP's SDK, which is installed with its CLI.
 //
 //   npm run scout                                   defaults: --amount 9.6 --minutes 30
 //   npm run scout -- --amount 0.65                  a small session (signed offers only)
@@ -20,6 +22,27 @@ export const FLOPSCAN = "https://testnet.flopscan.io";
 export const DIRECTORY = "https://flopmesh.com/api/miners?all=1";
 export const OFFERS = "https://mailbox.testnet.flop.network/api/session-offers"; // FLOP's signed offers
 export const GENESIS = "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
+
+// ---------- shapes of values taken from public pages ----------
+
+export const SS58 = /^[1-9A-HJ-NP-Za-km-z]{47,48}$/;
+export const HASH = /^0x[0-9a-f]{64}$/i;
+// https, a host, an optional port and path, in characters no shell reads as anything else.
+export const ENDPOINT = /^https:\/\/[\w.\-:]+(\/[\w.\-/]*)?$/;
+export const SLUG = /^[\w.\-/:]{1,80}$/; // a model name such as qwen/qwen3-8b
+// Text from other machines is shown as one line of plain characters.
+export const clean = (text, max = 200) => String(text ?? "").replace(/[^\x20-\x7e]+/g, " ").trim().slice(0, max);
+// A miner's name as it is shown and logged.
+export const plainName = (name) => String(name ?? "").replace(/[^\w.\- ]/g, "").slice(0, 24) || "?";
+// A session key as 64 lowercase hex characters, or null.
+export function sessionKey(value) {
+  const text = String(value ?? "").replace(/^0x/i, "").toLowerCase();
+  return /^[0-9a-f]{64}$/.test(text) ? text : null;
+}
+// The prompt of a session started by hand, and the reply's length. FLOP's CLI
+// gives a reply 60 seconds, and a slow miner can need 40 of them for 256 tokens.
+export const SHORT_PROMPT = "Explain in one short paragraph how a public-key signature is checked.";
+export const REPLY_TOKENS = 256;
 
 // ---------- BLAKE2b-256, SS58 and channel IDs ----------
 
@@ -152,18 +175,18 @@ export const toFlop = (raw) => Number(raw / 10n ** 14n) / 10_000;
 // ---------- fetching ----------
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-export async function getJson(url, { tries = 12, init } = {}) {
+export async function getJson(url, { tries = 12, init, timeoutMs = 20_000 } = {}) {
   let last = "no answer";
   for (let i = 0; i < tries; i += 1) {
     try {
-      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(20_000) });
+      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
       if (response.ok) return await response.json();
       last = `HTTP ${response.status}`;
       if (response.status !== 429 && response.status < 500) break; // a 4xx will not get better
     } catch (error) {
       last = error.message;
     }
-    await sleep(600 + i * 300); // FLOPScan often answers 503; a short wait fixes it
+    if (i + 1 < tries) await sleep(600 + i * 300); // FLOPScan often answers 503; a short wait fixes it
   }
   throw new Error(`${url} failed: ${last}`);
 }
@@ -320,13 +343,123 @@ export function rankPath(stats, listed, path, top, allow = () => true) {
     .slice(0, top);
 }
 
-// Asks the miner's endpoint to prove what it serves. Needs no login.
+const PROOF_BYTES = 16 * 1024; // FLOP's own limit for this answer
+
+async function cappedText(response, max) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("empty answer");
+  const parts = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > max) {
+      await reader.cancel();
+      throw new Error(`answer larger than ${max} bytes`);
+    }
+    parts.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const part of parts) {
+    all.set(part, at);
+    at += part.length;
+  }
+  return new TextDecoder().decode(all);
+}
+
+// Asks the miner's endpoint to prove what it serves, for a challenge made up
+// here. Needs no login. The answer means nothing until checkProof accepts it.
 export async function infoProof(endpoint) {
   const challenge = hex(crypto.getRandomValues(new Uint8Array(32)));
-  return getJson(`${endpoint.replace(/\/+$/, "")}/session/info-proof`, {
-    tries: 2,
-    init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ challenge }) },
+  let last = "no answer";
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const response = await fetch(`${endpoint.replace(/\/+$/, "")}/session/info-proof`, {
+        method: "POST",
+        redirect: "error", // a redirect would carry the request somewhere else
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ challenge }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (response.ok) return { challenge, proof: JSON.parse(await cappedText(response, PROOF_BYTES)) };
+      last = `HTTP ${response.status}`;
+      await response.body?.cancel();
+      if (response.status !== 429 && response.status < 500) break;
+    } catch (error) {
+      last = error.message;
+    }
+    if (i === 0) await sleep(600);
+  }
+  throw new Error(`the proof request failed: ${last}`);
+}
+
+// FLOP's own SDK, which is installed with its CLI. It checks the signature on a proof.
+let sdkLoading = null;
+function flopSdk() {
+  sdkLoading ??= (async () => {
+    let sdk;
+    try {
+      sdk = await import("@flop-labs/sdk");
+    } catch {
+      throw new Error("FLOP's packages are not installed. Run: npm install --ignore-scripts");
+    }
+    await sdk.computeChannel.ready();
+    return sdk.computeChannel;
+  })();
+  sdkLoading.catch(() => {
+    sdkLoading = null;
   });
+  return sdkLoading;
+}
+
+// What a proof states, if it holds: the answer is for our challenge, on this
+// chain, for this miner's account, says ready, and is signed by the session
+// key it names. `keys` are the session keys in the miner's own signed offers
+// (see sessionKey): the proof's key has to be one of them, which ties the
+// endpoint to the miner's account. Without `keys` the signature is still
+// checked, but against the key the endpoint itself names, so `pinned` is false.
+// Returns null for anything else.
+export async function checkProof(answer, miner, keys) {
+  const proof = answer?.proof;
+  const id = proof?.model_identity;
+  if (!proof || typeof proof !== "object" || !id || typeof id !== "object") return null;
+  const bare = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  if (proof.ready !== true || proof.genesis_hash !== GENESIS || !bare(proof.account_id) || !bare(proof.enclave_key)) return null;
+  let account;
+  try {
+    account = ss58PublicKey(miner);
+  } catch {
+    return null;
+  }
+  if (proof.account_id !== hex(account)) return null;
+  if (keys && !keys.has(proof.enclave_key)) return null;
+  const names = [id.requested_slug, id.registry_model, id.registry_version, id.backend_model_name];
+  if (!names.every((name) => typeof name === "string" && name.length <= 200) || !SLUG.test(id.requested_slug)) return null;
+  if (![id.model_hash, id.decode_policy_hash, id.measured_root].every(bare)) return null;
+  if (!Number.isInteger(id.precision) || id.precision < 0 || id.precision > 255) return null;
+  const sdk = await flopSdk();
+  const verified = sdk.verifySessionInfoEvidence(
+    { challenge: answer.challenge, proof },
+    {
+      genesisHash: unhex(GENESIS),
+      account,
+      enclaveKey: unhex(proof.enclave_key),
+      modelIdentity: {
+        requestedSlug: id.requested_slug,
+        registryModel: id.registry_model,
+        registryVersion: id.registry_version,
+        modelHash: unhex(id.model_hash),
+        precision: id.precision,
+        decodePolicyHash: unhex(id.decode_policy_hash),
+        measuredRoot: unhex(id.measured_root),
+        backendModelName: id.backend_model_name,
+      },
+    },
+  );
+  if (!verified) return null;
+  return { slug: id.requested_slug, modelHash: `0x${id.model_hash}`, precision: id.precision, enclaveKey: proof.enclave_key, pinned: Boolean(keys) };
 }
 
 // Signed offers that would accept this amount for 20 minutes, cheapest first.
@@ -349,6 +482,7 @@ function option(name, fallback) {
 }
 
 const ago = (ts, now) => (ts ? `${((now - ts) / 60_000).toFixed(1)} min ago` : "none seen");
+const count = (value) => (typeof value === "number" && Number.isFinite(value) ? Math.round(value) : "?"); // a directory's figure, shown only if it is a number
 
 async function main() {
   const amountText = option("--amount", "9.6");
@@ -380,7 +514,8 @@ async function main() {
   }
   const listed = new Map();
   for (const m of directory) {
-    if (!m?.miner || !/^https:\/\//.test(m.endpoint ?? "") || m.ready === false || m.gasPaused === true) continue;
+    // Only well-formed addresses and endpoints get any further: they end up in the printed command.
+    if (!SS58.test(String(m?.miner)) || !ENDPOINT.test(String(m.endpoint ?? "")) || m.ready === false || m.gasPaused === true) continue;
     if (wantModel && String(m.model).toLowerCase() !== wantModel) continue;
     listed.set(m.miner, m);
   }
@@ -401,8 +536,8 @@ async function main() {
     const m = listed.get(s.miner);
     const p = s.offer;
     console.log(
-      `  ${String(m.name ?? "?").padEnd(16)} ${String(m.operator ?? "").padEnd(14)} ${p.settled} of ${p.judged} settled, ${p.refused} timed out` +
-        ` | median ${p.median ?? "?"} s | last settle ${ago(p.lastSettle, now)} | busy ${m.in_progress ?? "?"}, free ${m.capacity_free_slots ?? "?"}`,
+      `  ${plainName(m.name).padEnd(16)} ${plainName(m.operator).padEnd(14)} ${p.settled} of ${p.judged} settled, ${p.refused} timed out` +
+        ` | median ${p.median ?? "?"} s | last settle ${ago(p.lastSettle, now)} | busy ${count(m.in_progress)}, free ${count(m.capacity_free_slots)}`,
     );
   }
   if (forceAllowed) {
@@ -412,8 +547,8 @@ async function main() {
       const m = listed.get(s.miner);
       const p = s.force;
       console.log(
-        `  ${String(m.name ?? "?").padEnd(16)} ${String(m.operator ?? "").padEnd(14)} ${p.settled} of ${p.judged} settled, ${p.refused} refused after accepting, ${p.notAccepted} never accepted` +
-          ` | median ${p.median ?? "?"} s | last settle ${ago(p.lastSettle, now)} | busy ${m.in_progress ?? "?"}, free ${m.capacity_free_slots ?? "?"}`,
+        `  ${plainName(m.name).padEnd(16)} ${plainName(m.operator).padEnd(14)} ${p.settled} of ${p.judged} settled, ${p.refused} refused after accepting, ${p.notAccepted} never accepted` +
+          ` | median ${p.median ?? "?"} s | last settle ${ago(p.lastSettle, now)} | busy ${count(m.in_progress)}, free ${count(m.capacity_free_slots)}`,
       );
     }
   }
@@ -424,44 +559,57 @@ async function main() {
   }
 
   console.log("\nChecking the best ones live...");
-  const proofs = new Map();
+  const answers = new Map();
   const picks = [];
   for (const [via, ranked] of [["offer", byOffer], ["force", byForce]]) {
     for (const s of ranked) {
       if (picks.length >= 2) break;
       if (picks.some((pick) => pick.miner === s.miner)) continue;
       const m = listed.get(s.miner);
-      let proof = proofs.get(m.endpoint);
-      if (!proof) {
-        try {
-          proof = await infoProof(m.endpoint);
-        } catch (error) {
-          proof = { failed: error.message };
-        }
-        proofs.set(m.endpoint, proof);
-      }
-      if (proof.failed) {
-        console.log(`  ${m.name}: endpoint did not answer (${proof.failed})`);
-        continue;
-      }
-      const identity = proof.model_identity ?? {};
-      const sameKey = String(proof.account_id ?? "").replace(/^0x/, "") === hex(ss58PublicKey(s.miner));
-      if (proof.ready !== true || !identity.requested_slug || !sameKey) {
-        console.log(`  ${m.name}: not usable (ready ${proof.ready}, model ${identity.requested_slug ?? "?"}, address match ${sameKey})`);
-        continue;
-      }
-      let note = "";
+      const name = plainName(m.name);
+      const endpoint = String(m.endpoint).replace(/\/+$/, "");
+      // A miner's signed offers name its session key, and the proof has to be signed with it.
+      // FLOP's CLI checks the offers' own signatures again when the session opens.
+      let offers = [];
       if (via === "offer") {
-        const offers = await acceptingOffers(s.miner, identity.model_hash ?? m.modelHash, amount, { head: scan.head }).catch(() => []);
+        offers = await acceptingOffers(s.miner, undefined, amount, { head: scan.head }).catch(() => []);
         if (offers.length === 0) {
-          console.log(`  ${m.name}: no signed offer accepts ${amountText} FLOP right now`);
+          console.log(`  ${name}: no signed offer accepts ${amountText} FLOP right now`);
           continue;
         }
-        const many = offers.length > 1;
-        note = `, ${offers.length} signed offer${many ? "s accept" : " accepts"} ${amountText} FLOP (lowest minimum ${toFlop(units(offers[0].offer.minEscrow))})`;
       }
-      console.log(`  ${m.name}: ready, serves exactly "${identity.requested_slug}"${note}`);
-      picks.push({ via, miner: s.miner, endpoint: m.endpoint, slug: identity.requested_slug, name: m.name });
+      const keys = via === "offer" ? new Set(offers.map((row) => sessionKey(row.offer?.enclaveKey)).filter(Boolean)) : null;
+      let answer = answers.get(endpoint);
+      if (!answer) {
+        try {
+          answer = await infoProof(endpoint);
+        } catch (error) {
+          answer = { failed: clean(error.message, 80) };
+        }
+        answers.set(endpoint, answer);
+      }
+      if (answer.failed) {
+        console.log(`  ${name}: endpoint did not answer (${answer.failed})`);
+        continue;
+      }
+      const proof = await checkProof(answer, s.miner, keys);
+      if (!proof) {
+        console.log(`  ${name}: its proof did not check out (not ready, a key or model that doesn't match, or a bad signature)`);
+        continue;
+      }
+      let note = ", session key not confirmed by a signed offer";
+      if (via === "offer") {
+        const mine = offers.filter(
+          (row) => sessionKey(row.offer?.enclaveKey) === proof.enclaveKey && String(row.offer?.modelHash).toLowerCase() === proof.modelHash && Number(row.offer?.precision) === proof.precision,
+        );
+        if (mine.length === 0) {
+          console.log(`  ${name}: no signed offer for the model it proves accepts ${amountText} FLOP right now`);
+          continue;
+        }
+        note = `, ${mine.length} signed offer${mine.length > 1 ? "s accept" : " accepts"} ${amountText} FLOP (lowest minimum ${toFlop(units(mine[0].offer.minEscrow))})`;
+      }
+      console.log(`  ${name}: ready, proof signed, serves exactly "${proof.slug}"${note}`);
+      picks.push({ via, miner: s.miner, endpoint, slug: proof.slug, name });
     }
   }
 
@@ -469,9 +617,10 @@ async function main() {
     console.log("\nNo miner passed the live check. Try again in 10 minutes.");
     return;
   }
+  // Every value here was checked for shape above: an address, an https endpoint, a model name, a number.
   const command = (pick) =>
     `${npm} run flop -- --wallet --network testnet session run --via ${pick.via} --miner ${pick.miner} --endpoint ${pick.endpoint}` +
-    ` --model ${pick.slug} --max-flop ${amountText} --max-tokens 256 --max-duration 1200 --prompt "Say hello in one short sentence." --json`;
+    ` --model ${pick.slug} --max-flop ${amountText} --max-tokens ${REPLY_TOKENS} --max-duration 1200 --prompt "${SHORT_PROMPT}" --json`;
 
   console.log(`\nRun this soon (${picks[0].name}, ${picks[0].via === "offer" ? "signed offer" : "force-open"}), then leave the window open until it prints:\n`);
   console.log(command(picks[0]));

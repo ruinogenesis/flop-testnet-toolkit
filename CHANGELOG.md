@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0 (8 Dec 2026)
+
+**Security**
+
+- Scout: the command it prints is meant to be pasted into a shell, and the miner's address, endpoint and model name went into it as the community directory and the miner's endpoint gave them. A listing or an endpoint could have put shell commands there. Only values with the shape of an address, an https endpoint and a model name are used now, and miners' names are reduced to plain characters before they are shown.
+- Auto-session and scout: a miner's live proof was compared with the miner's address, but its signature was never checked, so any endpoint could have claimed to be any miner. The proof is now verified with FLOP's SDK: it has to answer a challenge made up for that request, for this chain and the miner's account, and be signed by the session key that the miner's own signed offers name. The auto-session also requires that the offers FLOP's CLI has checked at a finalized block name that same key, and it leaves out a miner whose offers name more than one key, because the CLI takes whichever offer it finds first. Proof requests no longer follow redirects, and reading stops at 16 KB.
+- Launcher: with `--wallet` it now runs `session run` and `faucet request` only. FLOP's CLI has many other commands that sign, and the wallet reached all of them before. It also refuses `--keystore`, `--password-env`, `--signer` and `--new-wallet` beside `--wallet`, and catches key export and import in any word order, such as `keys --json export`.
+- `.gitignore`: every JSON file is ignored except `package.json` and `package-lock.json`. A wallet export is a JSON file under any name, and only some names were covered.
+
+**Fixed**
+
+- Auto-session: a miner's signed offers are used up by other sessions within seconds, and the last check could be 90 seconds old, more after a slow answer to the question at the start. A session on 7 Dec started that way and found no offer left. The offers are now read again just before the open, and after the question if it took a while. A miner whose offers are gone is skipped without anything being sent.
+- Auto-session: when the CLI ended without a clear result, the script could only report the balance. It now looks the channel up on FLOPScan and says whether it is settled, still open or refunded. A channel that FLOPScan shows as settled for the full escrow is reported as a settled session.
+- Auto-session: FLOP's CLI 0.11.1 refuses to open above a fee level of 50x. That refusal sends nothing, but it was treated as a failure and stopped the run. It is now retried on a later dip, and `--max-level` is 50 by default and at most.
+- Fees measured again on runtime 1014049: 0.0121 FLOP per 1x to open with a signed offer (was 0.0111), 0.0140 for a refund (was 0.0150). The escrow sizing uses the new figure.
+
+**Changed**
+
+- Auto-session: a session now has the model read a document and write a short reply about it, in place of a one-line greeting. The whole escrow goes to the miner whatever the session does, and compute is metered per token read or written, so this gives the miner real work for it. The prompt is one of seven tasks, changing daily, and the start of the README, at most 1,500 tokens. It is sized so that the miner's channel could settle the work within 60 seconds at its calibrated rate, and it falls back to one short question when that rate, or the model's compute per token and price, can't be read from FLOPScan. `--document N` sets the limit and `--prompt-file <path>` sends your own text.
+- The reply stays at 256 tokens. FLOP's CLI gives a reply 60 seconds, and replies of that length already took up to 39 seconds in sessions sampled on 7 Dec.
+- After a settled session, the script prints the compute FLOPScan credits to it.
+- FLOP's SDK 0.16.0, the version CLI 0.11.1 uses, is now a dependency of its own, because the proof check calls it. The scout needs the installed packages for its live check.
+- README: CLI 0.11.1, the fees and the 100x cap of runtime 1014049, the wallet commands, what a session asks, and the first live run of the auto-session.
+
 ## 0.3.2 (7 Dec 2026)
 
 **Fixed**
