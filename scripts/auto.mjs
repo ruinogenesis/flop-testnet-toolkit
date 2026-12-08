@@ -24,6 +24,7 @@
 //                  --yes             skip the question at the start
 
 import { spawn } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -31,8 +32,8 @@ import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
 import {
-  DIRECTORY, ENDPOINT, FEE_KEY, FLOPSCAN, HASH, OFFERS, REPLY_TOKENS, RPC, SHORT_PROMPT, SS58,
-  blake2b, checkProof, clean, decodeFixedU128, getJson, hex, infoProof, plainName, sessionKey, ss58PublicKey, unhex, units,
+  DIRECTORY, ENDPOINT, FEE_KEY, FLOPSCAN, HASH, OFFERS, REPLY_TOKENS, RPC, SS58,
+  blake2b, checkProof, clean, decodeFixedU128, getJson, hex, infoProof, plainName, sessionKey, shortPrompt, ss58PublicKey, unhex, units,
 } from "./scout.mjs";
 
 // ---------- what the chain charges (measured on Testnet runtime 1014049, 7 Dec 2026) ----------
@@ -48,18 +49,31 @@ const SETTLE_LAG = 8; // seconds a dip usually lasts before the climb starts
 // A session sends one prompt and gets one reply. The reply stays short:
 // FLOP's CLI gives it 60 seconds, and a slow miner can need 40 of them for
 // 256 tokens. Reading costs the miner a second or two and is metered like
-// writing, so the session has the model read a document and do one of these
-// tasks with it. The task changes daily.
+// writing, so the session has the model read part of a document and then do
+// one of these tasks with it. Where the part starts and ends, the task, the
+// number in it and a closing note are picked at random for each session, so
+// that sessions run with this toolkit seldom send the same text: FLOP's
+// session evidence records a hash of each prompt. `c(n)` picks a whole number
+// from 0 to n - 1.
 const TASKS = [
-  "Summarize the document below in five bullet points, then name its single most important point.",
-  "Write a short FAQ with four questions and answers for someone reading the document below for the first time.",
-  "Explain the document below to a beginner in plain language, in about 150 words.",
-  "List the main risks and caveats the document below describes, most serious first.",
-  "Write a one-paragraph abstract of the document below, then suggest a clearer title for it.",
-  "Pick out the key numbers in the document below and say what each one means.",
-  "Outline the document below as a numbered list, one line for each part.",
+  (c) => `Summarize the excerpt above in ${3 + c(4)} bullet points, then name its single most important point.`,
+  (c) => `Write a short FAQ with ${3 + c(3)} questions and answers for someone reading the excerpt above for the first time.`,
+  (c) => `Explain the excerpt above to a beginner in plain language, in about ${100 + 10 * c(11)} words.`,
+  (c) => `List up to ${3 + c(4)} risks or caveats the excerpt above describes, most serious first.`,
+  (c) => `Write an abstract of the excerpt above in at most ${60 + 10 * c(7)} words, then suggest a clearer title for it.`,
+  (c) => `Pick out up to ${3 + c(5)} key numbers in the excerpt above and say what each one means.`,
+  (c) => `Outline the excerpt above in at most ${4 + c(5)} numbered lines.`,
+  (c) => `Write ${2 + c(3)} questions a careful reader might still have after the excerpt above, and answer each from the text.`,
+  (c) => `Turn what the excerpt above tells its reader to do into a checklist of at most ${4 + c(5)} items.`,
+  (c) => `Say which part of the excerpt above is the easiest to get wrong, and why, in ${2 + c(3)} sentences.`,
 ];
-const PROMPT_CHARS = 12_000; // keeps the command line well inside what Windows allows
+const TASK_NOTES = ["", " Keep it brief.", " Use plain language.", " Quote the excerpt where it helps.", " Write for someone new to the project."];
+// The excerpt goes between these lines, so that the model can tell it from the task after it.
+const EXCERPT_START = "Here is an excerpt from the README of a software project.\n\n----- excerpt -----";
+const EXCERPT_END = "----- end of excerpt -----";
+// The most of a file that is read. What is sent is far less: at most 3,000
+// tokens, about 9,000 characters, well inside what a Windows command line allows.
+const SOURCE_CHARS = 100_000;
 const ALWAYS_TOKENS = 300; // a prompt this short is sent whatever is known about the miner
 
 // A cautious count of the tokens a text becomes: one for every 3 plain
@@ -81,7 +95,7 @@ export const plainText = (raw) =>
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim()
-    .slice(0, PROMPT_CHARS)
+    .slice(0, SOURCE_CHARS)
     .toWellFormed();
 
 // The longest start of `text` that fits in `tokens`, ended at a line or a word where it can be.
@@ -99,6 +113,59 @@ function cutTo(text, tokens) {
   return (at > low * 0.8 ? part.slice(0, at) : part).trimEnd().toWellFormed();
 }
 
+// A code block left open at the end of `part` is closed if that fits in `tokens`, else left out.
+function closeBlock(part, tokens) {
+  if ((part.match(/^```/gm)?.length ?? 0) % 2 === 0) return part;
+  const closed = `${part}\n\`\`\``;
+  if (tokensIn(closed) <= tokens) return closed;
+  return part.slice(0, Math.max(0, part.lastIndexOf("\n```"))).trimEnd();
+}
+
+// The longest start of `text` made of whole lines that fits in `tokens`. It
+// doesn't end on a heading or in an open code block. When a long paragraph
+// would leave less than half the room, it is cut at a word instead.
+export function cutLines(text, tokens) {
+  if (tokensIn(text) <= tokens) return text;
+  let plain = 0;
+  let other = 0;
+  let kept = 0; // lines
+  let end = 0; // characters
+  for (const line of text.split("\n")) {
+    let p = kept > 0 ? 1 : 0; // the line break in front of it
+    let o = 0;
+    for (const char of line) {
+      if (char.codePointAt(0) < 128) p += 1;
+      else o += 1;
+    }
+    if (Math.ceil((plain + p) / 3) + (other + o) * 2 > tokens) break;
+    plain += p;
+    other += o;
+    end += (kept > 0 ? 1 : 0) + line.length;
+    kept += 1;
+  }
+  // Not on a heading, a table's header with no rows, or blank lines, also once a code block is left out.
+  const tidy = (t) => t.replace(/(\n#{1,6} [^\n]*|\n\|[^\n]*\n\|[-:| ]+\||\n[ \t]*)+$/, "").trimEnd();
+  let part = tidy(closeBlock(tidy(text.slice(0, end)), tokens));
+  if (tokensIn(part) * 2 < tokens) {
+    // The "..." shows that the text goes on; 4 tokens are left for it and a closing fence.
+    const cut = cutTo(text, tokens - 4);
+    part = cut ? closeBlock(`${cut}...`, tokens) : "";
+  }
+  return part.toWellFormed();
+}
+
+// Where a document can be read from: the first line of each paragraph,
+// heading, table and list item, outside code blocks.
+export function startsOf(lines) {
+  const starts = [];
+  let fenced = false;
+  lines.forEach((line, i) => {
+    if (!fenced && line.trim() && (i === 0 || !lines[i - 1].trim() || /^(- |\* |\d+\. )/.test(line))) starts.push(i);
+    if (line.startsWith("```")) fenced = !fenced;
+  });
+  return starts.length ? starts : [0];
+}
+
 // How many tokens of document one turn may carry on this miner. A channel can
 // only settle work as fast as the miner's calibrated rate, `cap` G_n a second,
 // and not at all past its 20 minutes. So the whole turn is kept to what settles
@@ -112,21 +179,35 @@ export function documentRoom({ cap, gnPerToken, price, escrow }, cfg) {
   return Math.max(0, Math.min(cfg.documentTokens, Math.floor(Math.min(byTime, byTariff)) - REPLY_TOKENS - 64));
 }
 
-// The prompt for one session. `source` is { text, own, name }: your own file is
-// sent as it is, cut to the room there is; the README gets one of the tasks in
-// front. With no document, or too little room for one, it asks a short question.
-export function promptFor(room, source, now) {
-  const short = { prompt: SHORT_PROMPT, tokens: tokensIn(SHORT_PROMPT), document: null };
-  if (!source?.text) return short;
+// The prompt for one session. `source` is { text, own, name }. Your own file is
+// sent as it is, cut to the room there is. Otherwise the README is read from a
+// paragraph picked at random onwards, round to its start if there is room, and
+// cut at the end of a line, somewhere in the last tenth of the room; a task
+// picked at random comes after it. With no document, or too little room for
+// one, it asks a short question. `choose(n)` picks a whole number from 0 to
+// n - 1; tests pass their own.
+export function promptFor(room, source, choose = randomInt) {
+  const short = () => {
+    const question = shortPrompt(choose);
+    return { prompt: question, tokens: tokensIn(question), document: null };
+  };
+  if (!source?.text) return short();
   if (source.own) {
     const prompt = cutTo(source.text, Math.max(room, ALWAYS_TOKENS));
     return { prompt, tokens: tokensIn(prompt), document: source.name, whole: prompt.length === source.text.length };
   }
-  const task = TASKS[Math.floor(now / 86_400_000) % TASKS.length];
-  const text = room >= ALWAYS_TOKENS ? cutTo(source.text, room - tokensIn(task)) : "";
-  if (!text) return short;
-  const prompt = `${task}\n\n${text}`;
-  return { prompt, tokens: tokensIn(prompt), document: source.name, whole: text.length === source.text.length };
+  if (!(room >= ALWAYS_TOKENS)) return short();
+  const lines = source.text.split("\n");
+  const starts = startsOf(lines);
+  const first = starts[choose(starts.length)];
+  const text = (first === 0 ? lines : [...lines.slice(first), "", ...lines.slice(0, first)]).join("\n");
+  const task = `${TASKS[choose(TASKS.length)](choose)}${TASK_NOTES[choose(TASK_NOTES.length)]}`;
+  const frame = (excerpt) => `${EXCERPT_START}\n${excerpt}\n${EXCERPT_END}\n\n${task}`;
+  const most = room - tokensIn(frame("")) - 1; // the 1 covers rounding when the counts are added
+  const excerpt = cutLines(text, most - choose(Math.floor(most / 10) + 1));
+  if (!excerpt) return short();
+  const prompt = frame(excerpt);
+  return { prompt, tokens: tokensIn(prompt), document: source.name, whole: excerpt.length === text.length };
 }
 
 // ---------- pure decisions (no network, no clock) ----------
@@ -417,8 +498,9 @@ const usable = (rows, pick) => {
 };
 
 // What FLOPScan lists for each registered model: its G_n per token and the price of a G_n in FLOP.
+// FLOPScan often answers 503 for a moment, so it is asked as many times as for a miner's record.
 export async function modelRates() {
-  const body = await getJson(`${FLOPSCAN}/api/models`, { tries: 2 });
+  const body = await getJson(`${FLOPSCAN}/api/models`, { tries: 5 });
   const rates = new Map();
   for (const m of Array.isArray(body?.models) ? body.models : []) {
     const hash = String(m?.modelHash ?? "").toLowerCase();
@@ -448,8 +530,9 @@ const ratio = (pick) => pick.record.settled / (pick.record.judged + 1);
 // or less, a good recent record at this size, and a live proof. The cheapest
 // asks come first, because a lower minimum can be afforded at more moments.
 // The record counts sessions from just under the miner's minimum up to just
-// over `amount`: the sizes this could lock.
-export async function findMiners({ amount, head, wantModel, prefer, keep, now, log }) {
+// over `amount`: the sizes this could lock. `knownRates` are the model rates
+// an earlier search read, used if FLOPScan's model list doesn't load this time.
+export async function findMiners({ amount, head, wantModel, prefer, keep, now, log, knownRates }) {
   const body = await getJson(DIRECTORY, { tries: 3 });
   const listed = (Array.isArray(body) ? body : body.miners ?? body.data ?? []).filter(
     (m) => SS58.test(String(m?.miner)) && ENDPOINT.test(String(m.endpoint ?? "")) && m.ready !== false && m.gasPaused !== true,
@@ -457,7 +540,9 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
   const wanted = listed.filter((m) => !wantModel || String(m.model).toLowerCase() === wantModel);
   const first = new Set([...prefer, ...keep]);
   const feed = await allOffers();
-  const rates = await modelRates().catch(() => new Map()); // without them a session only sends a short prompt
+  // Without the rates no document can be sized, and a session sends only a short prompt.
+  const read = await modelRates().catch(() => new Map());
+  const rates = read.size ? read : knownRates?.size ? knownRates : read;
 
   const candidates = [];
   let cheapestAsk = null; // the lowest minimum any listed miner asks, whatever we can afford
@@ -535,6 +620,10 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
   log?.(`  ${listed.length} listed, ${candidates.length} asking ${amount.toFixed(2)} FLOP or less, ${ranked.length} of the ${checked.length} checked have a good record, ${picks.length} proved live`);
   if (candidates.length === 0 && cheapestAsk) log?.(`  The lowest minimum any listed miner asks right now is ${cheapestAsk.flop.toFixed(2)} FLOP.`);
   if (feed.missed > 0) log?.(`  (${feed.missed} page${feed.missed > 1 ? "s" : ""} of the offer feed did not load)`);
+  if (read.size === 0) {
+    log?.(rates.size ? "  (FLOPScan's model list did not load; the one from the last search is used)" : "  (FLOPScan's model list did not load, so a session sends only a short prompt until a later search reads it)");
+  }
+  picks.rates = rates;
   return picks;
 }
 
@@ -610,7 +699,7 @@ export function launch(args, { echo, killAfterMs, file = launcher } = {}) {
 const cliOffers = (pick, amount) =>
   launch(["--network", "testnet", "session", "offers", "--miner", pick.miner, "--model-hash", pick.modelHash, "--precision", String(pick.precision), "--max-flop", amount.toFixed(2), "--json"], { killAfterMs: 90_000 });
 
-export const sessionArgs = (pick, amount, prompt = SHORT_PROMPT) => [
+export const sessionArgs = (pick, amount, prompt = shortPrompt()) => [
   "--wallet", "--network", "testnet", "session", "run", "--via", "offer",
   "--miner", pick.miner, "--endpoint", pick.endpoint, "--model", pick.slug,
   "--max-flop", amount.toFixed(2), "--max-tokens", String(REPLY_TOKENS), "--max-duration", "1200",
@@ -650,6 +739,7 @@ export async function watch(cfg, deps) {
     lastTick: now(),
     misses: 0,
     noMinerSaidAt: 0,
+    rates: null, // FLOPScan's model rates from the last search that read them
   };
 
   const refreshAccount = async () => {
@@ -674,7 +764,8 @@ export async function watch(cfg, deps) {
     const amount = Math.max(cfg.minFlop, escrowFor(state.account.free, deepest, 0, cfg));
     state.planned = amount;
     if (!quiet) log(`Looking for miners whose signed offers ask ${flop(amount)} or less (the most this balance could lock at a deep dip)...`);
-    const picks = await findMiners({ amount, head: headNow(), wantModel: cfg.model, prefer: cfg.prefer, keep: state.picks.map((p) => p.miner), now, log: quiet ? null : log });
+    const picks = await findMiners({ amount, head: headNow(), wantModel: cfg.model, prefer: cfg.prefer, keep: state.picks.map((p) => p.miner), now, log: quiet ? null : log, knownRates: state.rates });
+    if (picks.rates?.size) state.rates = picks.rates;
     let confirmed = 0;
     let slowest = 0;
     for (const pick of picks) {
@@ -756,8 +847,21 @@ export async function watch(cfg, deps) {
     }
   };
 
-  const promptOf = (pick, amount) => promptFor(documentRoom({ cap: pick.cap, gnPerToken: pick.gnPerToken, price: pick.price, escrow: amount }, cfg), cfg.source, now());
-  const promptNote = (p) => (p.document ? `${p.document === "README.md" ? "a task about this project's README.md" : p.document}${p.whole ? "" : ", cut to fit"}, about ${p.tokens} tokens to read` : "a short question");
+  // The prompt for a session with this miner, and why it is only a short question when the README could have gone.
+  const promptOf = (pick, amount) => {
+    const asking = promptFor(documentRoom({ cap: pick.cap, gnPerToken: pick.gnPerToken, price: pick.price, escrow: amount }, cfg), cfg.source, deps.choose);
+    if (!asking.document && cfg.source?.text && cfg.documentTokens > 0) {
+      if (pick.gnPerToken === null || pick.price === null) asking.why = state.rates?.size ? "FLOPScan lists no rate for this miner's model" : "FLOPScan's model list did not load";
+      else if (!(pick.cap > 0)) asking.why = "FLOPScan shows no recent rate for this miner";
+      else asking.why = "this miner's channel has too little room for a document";
+    }
+    return asking;
+  };
+  const promptNote = (p) => {
+    if (!p.document) return `a short question${p.why ? ` (${p.why})` : ""}`;
+    const what = p.document === "README.md" ? "a task about part of this project's README.md" : `${p.document}${p.whole ? "" : ", cut to fit"}`;
+    return `${what}, about ${p.tokens} tokens to read`;
+  };
 
   // What FLOPScan shows for the channel an attempt opened. It is found by its
   // ID when the CLI printed one, else as this wallet's newest channel with
@@ -849,6 +953,8 @@ export async function watch(cfg, deps) {
   log("Watching. Leave this window open. Ctrl+C stops it; nothing is spent until it says a session is starting.");
   // The checks above may be minutes old by the time the question is answered.
   if (state.picks.length && now() - state.freshAt > 20_000) await refreshFresh().catch(() => {});
+  // The search and the question took time on purpose; only a gap from here on is a pause.
+  state.lastTick = now();
 
   // ---- the loop: one reading a second ----
   while (now() < cfg.deadline) {

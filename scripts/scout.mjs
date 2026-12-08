@@ -14,6 +14,7 @@
 //   npm run scout -- --amount 0.65                  a small session (signed offers only)
 //   npm run scout -- --model qwen/qwen3-14b --top 8
 
+import { randomInt } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 export const FLOPSCAN = "https://testnet.flopscan.io";
@@ -39,10 +40,37 @@ export function sessionKey(value) {
   const text = String(value ?? "").replace(/^0x/i, "").toLowerCase();
   return /^[0-9a-f]{64}$/.test(text) ? text : null;
 }
-// The prompt of a session started by hand, and the reply's length. FLOP's CLI
-// gives a reply 60 seconds, and a slow miner can need 40 of them for 256 tokens.
-export const SHORT_PROMPT = "Explain in one short paragraph how a public-key signature is checked.";
+// The reply's length. FLOP's CLI gives a reply 60 seconds, and a slow miner
+// can need 40 of them for 256 tokens.
 export const REPLY_TOKENS = 256;
+
+// A short question for a session that carries no document. It is put together
+// at random, so that sessions run with this toolkit don't all send the same
+// text: FLOP's session evidence records a hash of each prompt. Every piece is
+// safe inside double quotes, because the scout prints it in a command.
+const SHORT_TOPICS = [
+  "how a public-key signature is checked",
+  "what a hash function is used for",
+  "the difference between latency and throughput",
+  "why software releases carry version numbers",
+  "how a checksum catches a corrupted download",
+  "what a rate limit is and why web services use one",
+  "what a merge conflict in git is",
+  "how a nonce stops a message from being replayed",
+  "why a database uses an index",
+  "what a race condition is",
+];
+const SHORT_STYLES = [
+  () => "Explain in one short paragraph",
+  (c) => `In ${["two", "three", "four", "five"][c(4)]} sentences, explain`,
+  () => "Explain in plain words, in a few sentences,",
+  () => "Give a short, clear explanation of",
+  () => "For a newcomer, briefly explain",
+];
+const SHORT_ENDINGS = ["", " Give one example.", " Mention one common mistake.", " Keep it under 100 words."];
+// `choose(n)` picks a whole number from 0 to n - 1; tests pass their own.
+export const shortPrompt = (choose = randomInt) =>
+  `${SHORT_STYLES[choose(SHORT_STYLES.length)](choose)} ${SHORT_TOPICS[choose(SHORT_TOPICS.length)]}.${SHORT_ENDINGS[choose(SHORT_ENDINGS.length)]}`;
 
 // ---------- BLAKE2b-256, SS58 and channel IDs ----------
 
@@ -620,7 +648,7 @@ async function main() {
   // Every value here was checked for shape above: an address, an https endpoint, a model name, a number.
   const command = (pick) =>
     `${npm} run flop -- --wallet --network testnet session run --via ${pick.via} --miner ${pick.miner} --endpoint ${pick.endpoint}` +
-    ` --model ${pick.slug} --max-flop ${amountText} --max-tokens ${REPLY_TOKENS} --max-duration 1200 --prompt "${SHORT_PROMPT}" --json`;
+    ` --model ${pick.slug} --max-flop ${amountText} --max-tokens ${REPLY_TOKENS} --max-duration 1200 --prompt "${shortPrompt()}" --json`;
 
   console.log(`\nRun this soon (${picks[0].name}, ${picks[0].via === "offer" ? "signed offer" : "force-open"}), then leave the window open until it prints:\n`);
   console.log(command(picks[0]));

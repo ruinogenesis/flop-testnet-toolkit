@@ -87,10 +87,11 @@ Options: `--hours N` or `--until HH:MM` for the window, `--max-level`, `--max-fl
 A session sends one prompt and gets one reply. A cooperative settlement pays the miner the whole escrow whatever the session did, so the session should give it real work.
 
 - **The reply stays at 256 tokens.** FLOP's CLI gives a reply 60 seconds, and going over fails the session after the escrow is locked. In 46 settled sessions sampled on 7 Dec, a reply of that length took 7 seconds typically and up to 39.
-- **The prompt carries a document.** Compute is metered per token, read or written, at the same rate, and reading a few thousand tokens takes a miner a second or two. So `npm run auto` sends one of seven tasks (summarize, outline, write an FAQ and so on; it changes daily) followed by the start of this README.
-- **The document is sized for the miner.** A channel can settle work only as fast as the miner's calibrated rate, and not at all once its 20 minutes are up. The script reads that rate from the miner's recent channels on FLOPScan, and the model's compute per token and price from FLOPScan's model list. It then sends at most what the channel could settle within 60 seconds, a twentieth of its lifetime, and at most 1,500 tokens. If any of those figures is missing, it asks one short question instead.
+- **The prompt carries a document.** Compute is metered per token, read or written, at the same rate, and reading a few thousand tokens takes a miner a second or two. So `npm run auto` sends part of this README, between two marker lines, followed by a task about it: summarize it, outline it, write an FAQ and so on.
+- **Sessions seldom send the same text.** FLOP's session evidence records a hash of each prompt. For each session the script picks at random the paragraph the excerpt starts at, where in the last tenth of the room it ends, one of ten tasks, the number in it ("in 4 bullet points") and a closing note. The excerpt ends at the end of a line and never in an open code block, so the model answers the task instead of carrying on the text.
+- **The document is sized for the miner.** A channel can settle work only as fast as the miner's calibrated rate, and not at all once its 20 minutes are up. The script reads that rate from the miner's recent channels on FLOPScan, and the model's compute per token and price from FLOPScan's model list. It then sends at most what the channel could settle within 60 seconds, a twentieth of its lifetime, and at most 1,500 tokens. If any of those figures is missing, or the channel has too little room, it asks one short question instead, also put together at random, and the plan and the start of the session say why. FLOPScan's model list is asked for up to five times, and if it still doesn't load, the one from the last search is used.
 
-`--document N` changes the limit (0 to 3000 tokens; 0 sends the short question). `--prompt-file <path>` sends your own text file in place of the task and README, cut to the same limit. Whatever is sent goes to the miner that serves the session, so the file should hold nothing private.
+`--document N` changes the limit (0 to 3000 tokens; 0 sends a short question). `--prompt-file <path>` sends your own text file in place of the task and README, cut to the same limit. It is sent as it is, so every session with the same file sends the same text. Whatever is sent goes to the miner that serves the session, so the file should hold nothing private.
 
 ## Tested live on FLOP Testnet
 
@@ -118,7 +119,9 @@ That was a calm stretch. In the six hours after it the typical level was about 3
 
 The rest of the auto-session was tested against stand-ins for the node, the public pages and the CLI: settling on a dip, no dip, free failures retried on another miner, refunds, an escrow that stays locked, an outdated CLI, a slow CLI, a node that drops out, and a key press of Ctrl+C during a session. Since 0.4.0 the stand-in miners sign their proofs with real keys, and the tests add: forged, stale and oversized proofs, a proof for another account or model, an offer taken just before the open, a result the CLI loses but FLOPScan has, the CLI's 50x refusal, and the sizing of the document. The proof check was also run on two real proofs from a Testnet miner, one of each version, and on ten wrong variants of each. Its balance reader was checked against FLOP's public node and its commands against CLI 0.11.1.
 
-On 7 Dec 2026 (UTC) version 0.3.2 ran on the live network from Windows. The first attempt found no live offer left for its miner and cost nothing; the next, with another miner, settled about a minute after it opened. The document prompt and the checks added in 0.4.0 have not yet run in a live session.
+On 7 Dec 2026 (UTC) version 0.3.2 ran on the live network from Windows. The first attempt found no live offer left for its miner and cost nothing; the next, with another miner, settled about a minute after it opened.
+
+On 8 Dec 2026 (UTC) version 0.4.0 ran on the live network from Windows. Its first search planned a short question without saying why, most likely because FLOPScan's model list didn't load in time; it was stopped at the question and run again. The second run sent a task and the README to a miner with an 8B model, and the session settled cooperatively, with the proof and offer checks passing. The model carried on the README text, which had been cut mid-sentence, instead of doing the task. 0.4.1 deals with both problems.
 
 ## Quick start
 
@@ -154,10 +157,10 @@ A paid session, with the values the scout prints:
 npm run flop -- --wallet --network testnet session run --via offer \
   --miner <miner-address> --endpoint <miner-endpoint> --model <exact-model-name> \
   --max-flop 9.6 --max-tokens 256 --max-duration 1200 \
-  --prompt "Explain in one short paragraph how a public-key signature is checked." --json
+  --prompt "<the short question the scout prints>" --json
 ```
 
-Success prints `"cooperative": true` and `"verified_turns": 1`. The reply text itself doesn't matter; it may ramble until the token limit.
+Success prints `"cooperative": true` and `"verified_turns": 1`. The reply text itself doesn't matter; it may ramble until the token limit, and nothing in it should be taken as a fact about FLOP or this toolkit. The scout picks the question at random each time it runs.
 
 Run the scout's backup command only if the first one failed without printing a channel ID. If a result prints a channel ID, that channel holds your escrow, so check it on FLOPScan before running anything else.
 
@@ -199,7 +202,7 @@ Everything lives in `.env`. Copy `.env.example` to start.
 - The auto-session reads only the public address from the wallet file. The password goes to FLOP's CLI alone, through the launcher, exactly as in a session you start yourself. Its own requests are read-only, and values taken from public pages are checked for shape before they are passed to the CLI as arguments, never through a shell.
 - A miner's endpoint is believed only after its proof checks out: an answer to a challenge made up on the spot, for this chain and the miner's account, signed by the session key named in the miner's signed offers. FLOP's SDK does the signature check. Proof requests don't follow redirects and stop reading at 16 KB.
 - The scout and the balance check never read the password. Everything they download is treated as data. The command the scout prints is built only from values that passed a shape check, because it is meant to be pasted into a shell. The scout's only request to FLOP's node is a read of the fee level; it signs nothing.
-- A session's prompt goes to the miner that serves it. By default that is a task and part of this README. A file given with `--prompt-file` should hold nothing private.
+- A session's prompt goes to the miner that serves it, and FLOP's session evidence records a hash of it. By default it is part of this README and a task, picked at random for each session, so prompts seldom repeat across sessions or across people running this toolkit. A file given with `--prompt-file` is sent as it is and should hold nothing private.
 
 ## Status
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.1 (8 Dec 2026)
+
+**Fixed**
+
+- Auto-session: whenever FLOPScan's model list didn't load during the search, a session sent a short question in place of the README and said nothing about why. That is the most likely reason the first live run of 0.4.0 planned one. The list is now asked for up to five times, the one an earlier search read is kept for when it doesn't load, the search says when it couldn't be read, and the plan and the start of the session give the reason for any short question.
+- Auto-session: the README excerpt came after the task and was cut in the middle of a sentence, so in that run the model carried on writing the README instead of doing the task. The excerpt now comes first, between two marker lines, and ends at the end of a line, never on a heading or in an open code block. The task follows it.
+- Auto-session: the time spent finding miners and waiting for the answer to the question at the start was reported as "This PC or its connection paused".
+
+**Changed**
+
+- Auto-session: what a session sends is now picked at random for each session: the paragraph of the README the excerpt starts at, where in the last tenth of the room it ends, one of ten tasks, the number in it and a closing note. Before, it was one of seven tasks a day and always the start of the README, so every session run with this toolkit on the same day sent the same text, and FLOP's session evidence records a hash of each prompt. In tests, 20,000 prompts drawn this way gave more than 15,000 different ones. The README is read in full for this, instead of its first 12,000 characters.
+- The short question, sent when there is no room for a document and printed by the scout, is put together at random from 320 versions instead of always being the same.
+- README: what a session asks, and the first live run of 0.4.0.
+
 ## 0.4.0 (8 Dec 2026)
 
 **Security**
