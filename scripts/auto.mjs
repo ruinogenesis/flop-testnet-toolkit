@@ -754,10 +754,134 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
   return picks;
 }
 
-// ---------- running FLOP's CLI through the launcher ----------
-
 const projectFile = (relative) => fileURLToPath(new URL(`../${relative}`, import.meta.url));
 const launcher = projectFile("scripts/flop.mjs");
+
+// ---------- a miner's free capacity (read-only, signs nothing) ----------
+
+// Since Testnet runtime 1014049 every open reserves part of the miner's
+// calibrated rate, and the chain refuses an open that doesn't fit:
+// computeChannel.MinerCapacityFullyReserved. A refused open still pays its
+// fee, so FLOP's SDK reads the miner's capacity before an open, and so does
+// this. FLOP's CLI 0.11.1 doesn't, for an open with a signed offer.
+//
+// `room` is what the SDK reads, at the last finalized block: { fits, reason }.
+// This turns it into a plain answer: fits (true or false) and why not, or null
+// when it can't be told (a runtime without capacity reservations, or a read
+// that failed), in which case the open goes ahead as before.
+export function capacityAnswer(room) {
+  if (!room || typeof room.fits !== "boolean") return null;
+  const why = { fully_reserved: "every slot is reserved", too_many_reservations: "it has as many open channels as it may", no_cap: "it has no live calibration" }[room.reason] ?? "no room";
+  return { fits: room.fits, why: room.fits ? null : why };
+}
+
+// A reader of miners' capacity. It asks scripts/capacity.mjs, a process of
+// its own started on first use, which reads with FLOP's SDK over its own
+// connection to FLOP's node. One question at a time, `timeoutMs` each. The
+// answer is null whenever it can't be told: no answer in time, the reader
+// not running, or a runtime without capacity reservations. After two
+// questions in a row go unanswered, it doesn't ask for `restMs`, so that a
+// node it can't reach doesn't hold up every search. After the reader has
+// stopped three times it isn't started again.
+export function capacityReader({ file = projectFile("scripts/capacity.mjs"), timeoutMs = 20_000, restMs = 300_000, now = Date.now } = {}) {
+  let child = null;
+  let starts = 0;
+  let unanswered = 0;
+  let restUntil = 0;
+  let nextId = 0;
+  let queue = Promise.resolve();
+  const waiting = new Map();
+  const start = () => {
+    if (child) return child;
+    if (starts >= 3) return null;
+    starts += 1;
+    const c = spawn(process.execPath, [file], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    let rest = "";
+    c.stdout.on("data", (chunk) => {
+      rest += chunk;
+      const lines = rest.split("\n");
+      rest = lines.pop();
+      for (const line of lines) {
+        let body;
+        try {
+          body = JSON.parse(line);
+        } catch {
+          continue; // a notice from the node library, not an answer
+        }
+        const done = waiting.get(body?.id);
+        if (!done) continue; // an answer that came too late
+        waiting.delete(body.id);
+        done(typeof body.fits === "boolean" ? capacityAnswer({ fits: body.fits, reason: body.reason }) : null);
+      }
+    });
+    const gone = () => {
+      if (child === c) child = null;
+      for (const done of waiting.values()) done(null);
+      waiting.clear();
+    };
+    c.on("exit", gone);
+    c.on("error", gone);
+    c.stdin.on("error", () => {});
+    child = c;
+    return c;
+  };
+  const ask = (miner) =>
+    new Promise((resolve) => {
+      if (now() < restUntil || !SS58.test(String(miner))) return resolve(null);
+      const c = start();
+      if (!c) return resolve(null);
+      nextId += 1;
+      const id = nextId;
+      const timer = setTimeout(() => {
+        waiting.delete(id);
+        unanswered += 1;
+        if (unanswered >= 2) {
+          unanswered = 0;
+          restUntil = now() + restMs;
+        }
+        resolve(null);
+      }, timeoutMs);
+      waiting.set(id, (answer) => {
+        clearTimeout(timer);
+        unanswered = 0;
+        resolve(answer);
+      });
+      try {
+        c.stdin.write(`${id} ${miner}\n`);
+      } catch {
+        waiting.get(id)?.(null);
+      }
+    });
+  const read = (miner) => {
+    const turn = queue.then(() => ask(miner));
+    queue = turn.catch(() => null);
+    return turn;
+  };
+  read.close = async () => {
+    const c = child;
+    if (!c) return;
+    child = null;
+    try {
+      c.stdin.end();
+    } catch {}
+    await new Promise((done) => {
+      const timer = setTimeout(() => {
+        try {
+          c.kill();
+        } catch {}
+        done();
+      }, 1500);
+      c.once("exit", () => {
+        clearTimeout(timer);
+        done();
+      });
+    });
+  };
+  return read;
+}
+
+// ---------- running FLOP's CLI through the launcher ----------
+
 
 // Runs `node scripts/flop.mjs <args>` and waits for it.
 //   killAfterMs: only for wallet-free checks, which are safe to stop.
@@ -841,6 +965,8 @@ const x = (level) => `${level < 10 ? level.toFixed(1) : Math.round(level)}x`;
 const flop = (n) => `${n.toFixed(2)} FLOP`;
 const IDLE_MS = 15 * 60_000; // after a settled session, how long to go on looking for a miner that fits what is left
 const POOR_MS = 15 * 60_000; // how long a miner found without a good record is left out of searches
+const FULL_MS = 5 * 60_000; // how long a miner whose capacity was found fully booked is left out
+const MAX_REFUSALS = 3; // opens the chain may refuse for a miner's capacity in one run before it stops
 const FEED_MS = 180_000; // how long FLOP's whole offer feed is used again before it is read afresh
 // A duration for the plan: seconds when short, else minutes.
 const lasting = (seconds) => (seconds < 90 ? `${Math.round(seconds)} s` : `${Math.round(seconds / 60)} min`);
@@ -878,7 +1004,8 @@ export async function watch(cfg, deps) {
     used: new Set(), // the miners they were with
     wish: firstWish(deps.choose), // what the first session locks when the balance allows: see firstWish
     waitingSince: null, // since when the fee level has been fine but no miner fit the balance
-    poor: new Map(), // miner -> until when it is left out of searches, after one found it without a good record
+    poor: new Map(), // miner -> until when it is left out of searches, after one found it without a good record or full
+    refusals: 0, // opens the chain refused in this run because the miner's capacity was full
     feed: null, // FLOP's offer feed as the last search read it
     feedAt: 0,
   };
@@ -946,6 +1073,14 @@ export async function watch(cfg, deps) {
     let slowest = 0;
     for (const pick of picks) {
       if (confirmed >= (most > 1 ? 3 : 2)) break; // enough confirmed miners: one to open with and a spare, or two when more sessions follow
+      // A miner whose capacity is fully booked would make the chain refuse the open, and the fee would still be paid.
+      const room = deps.capacity ? await deps.capacity(pick.miner).catch(() => null) : null;
+      if (room && !room.fits) {
+        state.poor.set(pick.miner, now() + FULL_MS);
+        if (!quiet) log(`  ${pick.name}: its capacity is fully booked right now (${room.why}), so it is left out for ${FULL_MS / 60_000} minutes`);
+        continue;
+      }
+      if (!quiet && deps.capacity) log(room ? `  ${pick.name}: FLOP's node shows room for another channel` : `  ${pick.name}: FLOP's node didn't say whether it has room, so that check is skipped`);
       // Asked about what a session would lock, so an offer at the miner's minimum has to be there.
       const check = await deps.cliOffers(pick, sizeOf(pick).lock);
       const text = `${check.stdout}\n${check.stderr}`;
@@ -1158,7 +1293,7 @@ export async function watch(cfg, deps) {
   if (cfg.capped) plan.push(`Note          --max-level is treated as ${CLI_CEILING}: FLOP's CLI refuses to open above that.`);
   if (cfg.documentUnused) plan.push("Note          --document only applies with --prompt-file. This session asks a short question.");
   else if (!cfg.source?.text) plan.push("Note          No --prompt-file, so each session asks one short question. A session does far more verified compute when the model reads a long text of yours.");
-  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. It stops after any failed attempt that costs FLOP.`, "");
+  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. It stops after any failed attempt that costs FLOP, except an open the chain refuses for a full miner (only its fee is lost; up to ${MAX_REFUSALS} a run).`, "");
   for (const line of plan) log(line, { plain: true });
 
   if (cfg.dryRun) {
@@ -1214,9 +1349,19 @@ export async function watch(cfg, deps) {
       const fits = readyNow.filter((p) => lockOf(p, verdict.amount) <= verdict.amount).sort((a, b) => asked(b) - asked(a) || used(a) - used(b));
       let pick = null;
       for (const candidate of fits.slice(0, 2)) {
-        if ((await stillOffered(candidate, lockOf(candidate, verdict.amount))) === false) {
+        // One more look at the offer and at the miner's capacity, side by side: neither may be there any more.
+        const [offered, room] = await Promise.all([
+          stillOffered(candidate, lockOf(candidate, verdict.amount)),
+          deps.capacity ? Promise.race([deps.capacity(candidate.miner).catch(() => null), sleep(6000).then(() => null)]) : null,
+        ]);
+        if (offered === false) {
           candidate.fitting = 0; // not ready again until the next re-check finds an offer
           log(`${candidate.name}'s signed offer was taken a moment ago. Nothing was sent.`);
+          continue;
+        }
+        if (room && !room.fits) {
+          state.cooling.set(candidate.miner, now() + FULL_MS);
+          log(`${candidate.name}'s capacity is fully booked right now (${room.why}). Nothing was sent; it is left out for ${FULL_MS / 60_000} minutes.`);
           continue;
         }
         pick = candidate;
@@ -1316,6 +1461,7 @@ export async function watch(cfg, deps) {
     if (state.done.length === 0) return outcome;
     // Attempts that sent nothing cost nothing, so the sessions before them stand as the run's result.
     if (outcome.reason === "attempts") return finished(`${cfg.maxAttempts} attempts in a row sent nothing`);
+    if (outcome.reason === "refused") return finished(`the chain refused ${MAX_REFUSALS} opens because the miner's capacity was full`);
     log(`Before this, ${state.done.length} session${state.done.length === 1 ? "" : "s"} of this run settled.`);
     return { ...outcome, count: state.done.length, all: state.done };
   }
@@ -1398,6 +1544,22 @@ export async function watch(cfg, deps) {
     }
     // No clear result from the CLI. FLOPScan shows what became of the channel, if one was opened.
     const seen = await lookUp(pick, startedAt, result?.channel);
+    // The chain refused the open because the miner's capacity filled up before it landed. Then no
+    // channel exists, nothing is locked and only the open fee was paid: that is a cost, but a small,
+    // known one, so the run goes on with other miners, up to MAX_REFUSALS times.
+    const refused = /MinerCapacityFullyReserved|TooManyCapacityReservations|capacity reservations leave no room/i.test(message);
+    if (refused && result?.ok === false && !result.channel && !seen && spent >= 0 && spent < Math.min(0.1, amount / 2)) {
+      state.refusals += 1;
+      state.cooling.set(pick.miner, Infinity);
+      state.poor.set(pick.miner, Infinity);
+      log(`The chain refused the open: ${pick.name}'s capacity was fully booked by the time it landed. No channel was opened and nothing is locked. The open fee was ${flop(spent)}. Balance now ${flop(after.free)}.`);
+      if (state.refusals >= MAX_REFUSALS) {
+        log(`Stopping: the chain has refused ${state.refusals} opens this way in this run.`);
+        return { done: true, status: "stopped", reason: "refused", spent };
+      }
+      log(`${pick.name} is left out for the rest of this run. Looking at the next miner.`);
+      return { done: false };
+    }
     const channelText = seen ? `channel ${seen.channelId}` : result?.channel ? `channel ${clean(result.channel, 70)}` : "a channel on-chain";
     if (seen?.status === "settled" && Math.abs(seen.escrow - amount) < 0.011 && spent > amount * 0.9) {
       const fee = spent - amount;
@@ -1535,6 +1697,7 @@ async function main() {
   };
 
   const node = chain();
+  const capacity = capacityReader();
   let sessionRunning = false;
   process.on("SIGINT", () => {
     if (sessionRunning) {
@@ -1551,6 +1714,7 @@ async function main() {
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
     log,
     cliOffers,
+    capacity,
     runSession: async (pick, amount, prompt) => {
       sessionRunning = true;
       try {
@@ -1580,6 +1744,7 @@ async function main() {
   try {
     const outcome = await watch(cfg, deps);
     node.close();
+    await Promise.race([capacity.close(), new Promise((done) => setTimeout(done, 3000))]);
     process.exit(outcome.status === "settled" || outcome.status === "dry-run" ? 0 : outcome.status === "no-dip" || outcome.status === "declined" ? 2 : 3);
   } catch (error) {
     node.close();

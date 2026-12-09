@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.5 (9 Dec 2026)
+
+**Fixed**
+
+- Auto-session: the chain refused opens with `computeChannel.MinerCapacityFullyReserved`, and each refusal stopped the run. Since runtime 1014049 every open reserves part of the miner's calibrated rate, and an open that no longer fits is refused but still pays its fee. FLOP's SDK reads a miner's free capacity before an open, but FLOP's CLI 0.11.1 doesn't for an open with a signed offer. In the first live run of 0.4.4, on 9 Dec, two sessions settled and the third open was refused, and the next run's first open was refused as well, both by miners serving the 32B model. The script now reads the miner's capacity with FLOP's SDK when a search picks the miner and again just before the open, and leaves out a miner that is full for 5 minutes.
+- Auto-session: a refusal for capacity no longer stops the run. When the chain refuses an open that way, the CLI reports no channel, FLOPScan shows none and only the open fee left the wallet, the miner is left out for the rest of the run and the next one is tried. After 3 such refusals in a run it stops. Every other failure with a cost still stops the run at once.
+
+**Added**
+
+- `scripts/capacity.mjs`: reads miners' free capacity from FLOP's node with FLOP's SDK (`computeChannel.readMinerCapacity`). It runs as a process of its own, started and stopped by the watcher, and has no wallet: it signs and sends nothing. If it can't answer, the open goes ahead as before, and after two questions in a row go unanswered it isn't asked for 5 minutes.
+
+**Changed**
+
+- The first search says, for each miner it confirms, whether FLOP's node shows room for another channel.
+- README: the capacity check, the one failure the run goes on after, and the first live run of 0.4.4.
+
+**Not yet run live**
+
+- The capacity read has been tested against a stand-in for the reader and FLOP's node; it hasn't been run against the live node. The dry run shows whether it works there: each confirmed miner gets a line saying whether FLOP's node shows room.
+
 ## 0.4.4 (9 Dec 2026)
 
 **Fixed**
