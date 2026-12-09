@@ -1,26 +1,35 @@
-// Waits for the network's fee level to dip, then runs ONE paid session.
+// Waits for the network's fee level to be low, then runs paid sessions one
+// after another, each with a different miner where it can, while the balance
+// lasts.
 //
-// Why: the fee to open a session is set by the fee level of the block the
-// open lands in. That level swings several-fold every minute or two, and it
-// climbs about 3% a second right after each dip. So the cost depends on
-// starting within a second of a dip, which a person can't do by hand.
+// Why wait: the fee to open a session is set by the fee level of the block
+// the open lands in. When the network is busy that level swings several-fold
+// every minute or two, and it climbs about 3% a second right after each dip.
+// So the cost depends on starting within a second of a dip, which a person
+// can't do by hand.
+//
+// Why several sessions: a session counts for the compute the miner verifiably
+// did (G_n) at the network's fixed price, and for no more than its escrow.
+// One turn's compute prices far below any miner's minimum, so each session
+// locks just that minimum and the rest of the balance goes to the next one.
 //
 // You start it, read the plan it prints, type yes, and leave the window open.
 // It never reads your password: at the right moment it starts the same
 // launcher command you would type (npm run flop -- --wallet session run ...).
 //
-//   npm run auto                      watch for up to 3 hours
+//   npm run auto                      run for up to 3 hours
 //   npm run auto -- --dry-run         check everything now and spend nothing
-//   npm run auto -- --hours 6         watch for longer (at most 24)
+//   npm run auto -- --hours 6         keep going for longer (at most 24)
 //   npm run auto -- --until 08:30     or until a clock time (24-hour, local)
 //
-//   other options: --max-level 50    never open above this fee level (FLOP's CLI refuses above 50)
-//                  --max-flop 9.6    cap the escrow
-//                  --min-flop 3      smallest escrow worth opening
-//                  --model qwen/qwen3-8b   only miners serving this model
+//   other options: --sessions 20     the most sessions in one run (1 to 40)
+//                  --prompt-file book.txt   have the model read part of a text file of yours
+//                  --document 9000   with --prompt-file: the most tokens of it to send (at most 9000)
+//                  --max-level 50    never open above this fee level (FLOP's CLI refuses above 50)
+//                  --max-flop 2      leave out miners whose minimum is above this
+//                  --min-flop 1      never lock less than this in a session
+//                  --model qwen/qwen3-32b-fp8   only miners serving this model
 //                  --prefer <miner>[,<miner>]   try these miners first
-//                  --prompt-file notes.txt   have the model read part of a text file of yours
-//                  --document 1500   with --prompt-file: the most tokens of it to send (at most 3000)
 //                  --yes             skip the question at the start
 
 import { spawn } from "node:child_process";
@@ -52,10 +61,11 @@ const SETTLE_LAG = 8; // seconds a dip usually lasts before the climb starts
 // scout.mjs). Nothing from this project is ever sent: its text is public, so
 // it would tell the miner which program a wallet runs. With --prompt-file the
 // session has the model read part of a text file of your own and do one of
-// these tasks with it; reading costs the miner a second or two and is metered
-// like writing. Where the part starts and ends, the task, the number in it
-// and a closing note are picked at random for each session, so two sessions
-// seldom send the same text. `c(n)` picks a whole number from 0 to n - 1.
+// these tasks with it. Reading is where a session's compute comes from: it
+// is metered like writing, and a miner reads thousands of tokens in the time
+// it writes a few dozen. Where the part starts and ends, the task, the number
+// in it and a closing note are picked at random for each session, so two
+// sessions seldom send the same text. `c(n)` picks a whole number from 0 to n - 1.
 const TASKS = [
   (c) => `Summarize the excerpt above in ${3 + c(4)} bullet points, then name its single most important point.`,
   (c) => `Write a short FAQ with ${3 + c(3)} questions and answers for someone reading the excerpt above for the first time.`,
@@ -72,9 +82,17 @@ const TASK_NOTES = ["", " Keep it brief.", " Use plain language.", " Quote the e
 // The excerpt goes between these lines, so that the model can tell it from the task after it.
 const EXCERPT_START = "Here is an excerpt from a document.\n\n----- excerpt -----";
 const EXCERPT_END = "----- end of excerpt -----";
-// The most of a file that is read. What is sent is far less: at most 3,000
-// tokens, about 9,000 characters, well inside what a Windows command line allows.
-const SOURCE_CHARS = 100_000;
+// The most of a file that is read. What is sent is far less: at most 9,000
+// tokens by the cautious count below, about 27,000 characters of English.
+const SOURCE_CHARS = 400_000;
+// The prompt is one command-line argument. Windows allows 32,767 characters
+// for a whole command line, and a quote or a backslash can take two of them.
+const LINE_CHARS = 30_000;
+export const lineLength = (text) => {
+  let length = text.length;
+  for (const char of text) if (char === '"' || char === "\\") length += 1;
+  return length;
+};
 const ALWAYS_TOKENS = 300; // the least room worth sending a document in; with less, the session asks a short question
 
 // A cautious count of the tokens a text becomes: one for every 3 plain
@@ -198,11 +216,16 @@ export function promptFor(room, source, choose = randomInt) {
   const text = (first === 0 ? lines : [...lines.slice(first), "", ...lines.slice(0, first)]).join("\n");
   const task = `${TASKS[choose(TASKS.length)](choose)}${TASK_NOTES[choose(TASK_NOTES.length)]}`;
   const frame = (excerpt) => `${EXCERPT_START}\n${excerpt}\n${EXCERPT_END}\n\n${task}`;
-  const most = room - tokensIn(frame("")) - 1; // the 1 covers rounding when the counts are added
-  const excerpt = cutLines(text, most - choose(Math.floor(most / 10) + 1));
-  if (!excerpt) return short();
-  const prompt = frame(excerpt);
-  return { prompt, tokens: tokensIn(prompt), document: source.name, whole: excerpt.length === text.length };
+  let most = room - tokensIn(frame("")) - 1; // the 1 covers rounding when the counts are added
+  // A text full of quotes or backslashes can be too long for a command line while its tokens fit: then less of it goes.
+  for (let i = 0; i < 12; i += 1) {
+    const excerpt = cutLines(text, most - choose(Math.floor(most / 10) + 1));
+    if (!excerpt) break;
+    const prompt = frame(excerpt);
+    if (lineLength(prompt) <= LINE_CHARS) return { prompt, tokens: tokensIn(prompt), document: source.name, whole: excerpt.length === text.length };
+    most = Math.floor(most * 0.85);
+  }
+  return short();
 }
 
 // ---------- pure decisions (no network, no clock) ----------
@@ -224,14 +247,28 @@ export const worstLevel = (level, lag) => level * RISE ** Math.max(25, lag + 15)
 // What it usually lands at.
 export const likelyLevel = (level, lag) => level * 1.03 ** Math.max(0, lag - SETTLE_LAG);
 
-// The escrow to lock: everything except the worst-case fee and a small reserve.
-// If the fee came to more than what's kept back, the open would fail and
-// still cost the fee, so the reserve is generous. What isn't spent stays in
-// the wallet for the next session.
+// The most that could be locked: everything except the worst-case fee and a
+// small reserve. If the fee came to more than what's kept back, the open would
+// fail and still cost the fee, so the reserve is generous. What isn't spent
+// stays in the wallet for the next session.
 export function escrowFor(balance, level, lag, cfg) {
   const reserve = OPEN_FEE * worstLevel(level, lag) + cfg.keep;
   return Math.floor(Math.min(cfg.maxFlop, balance - reserve) * 100) / 100;
 }
+
+// What a session does lock: the miner's minimum, in whole hundredths, and
+// never less than `floor`. A session counts for its verified compute at the
+// network's fixed price, capped by its escrow, and one turn's compute prices
+// far below any minimum. FLOP locked above the minimum buys nothing; left in
+// the wallet it opens the next session.
+export const lockFor = (minEscrow, floor = 0) => Math.max(floor, Math.ceil(minEscrow * 100 - 1e-6) / 100);
+// The first session of a run locks at least this. FLOP's faucet refills a
+// wallet that paid miners 0.5 FLOP or more since its last grant, and a miner
+// is paid 85% of the escrow, so one session is then enough for the next refill.
+export const FIRST_LEAST = 0.6;
+// When the balance allows, the first lock is a little more, by an amount
+// drawn for each run, so that these sessions don't all carry the same figure.
+export const firstWish = (choose = randomInt) => (FIRST_LEAST * 100 + choose(13)) / 100;
 
 // The highest fee level at which `escrow` FLOP can be locked with the worst-case fee still kept back.
 export const levelFor = (balance, escrow, lag, cfg) => (balance - cfg.keep - escrow) / (OPEN_FEE * worstLevel(1, lag));
@@ -240,8 +277,10 @@ export const levelFor = (balance, escrow, lag, cfg) => (balance - cfg.keep - esc
 // their own settlement fee, so it rises with the fee level. The open goes at
 // a dip (the lowest few percent of recent readings), or lower still if that
 // is what it takes to afford both the miner's minimum and the worst-case fee.
-export function decide({ level, previous, levels, secondsLeft, balance, lag, cfg, need = 0 }) {
-  const least = Math.max(cfg.minFlop, need);
+// `amount` in the answer is the most that could be locked at this level; the
+// session locks less, the miner's minimum (see lockFor).
+export function decide({ level, previous, levels, secondsLeft, balance, lag, cfg, need = 0, floor = cfg.minFlop }) {
+  const least = lockFor(need, floor);
   const dip = targetLevel(levels, secondsLeft, cfg);
   const target = Math.min(dip, levelFor(balance, least, lag, cfg));
   if (level > target) return { go: false, target, why: level > dip ? "above the target" : "the balance is too small at this fee level" };
@@ -517,26 +556,37 @@ export function capFrom(sessions, now) {
 }
 
 const flopOf = (row) => Number(units(row.offer.minEscrow)) / 1e18;
-const half = (flop) => Math.round(flop * 2) / 2; // miners price in steps; 4.5 and 4.6 are the same tier
 const ratio = (pick) => pick.record.settled / (pick.record.judged + 1);
+// Miners whose worth is within about 40% of each other count as equals: a step is half a doubling.
+export const step = (worth) => (worth > 0 ? Math.round(Math.log2(worth) * 2) : -1000);
 
 // Finds miners to open with. `amount` is the most that could be locked, at
 // the deepest dip seen lately. A miner needs a signed offer asking that much
 // or less, a good recent record at this size, and a live proof. The record
-// counts sessions from just under the miner's minimum up to just over
-// `amount`: the sizes this could lock.
+// counts sessions from just under what a session would lock with the miner
+// up to four times that: a miner can settle large sessions and still let
+// small ones lapse.
 //
-// Which of the suitable miners is taken is left to chance. A miner whose
-// minimum is at most half of `amount` has room to spare at any fee level this
-// would open at, so those are all as good as each other, and the ones looked
-// at are drawn from them at random. Otherwise every copy of this script
-// running at the same time would work out the same "best" miner and open with
-// it. Only when the balance is small, and few minimums fit comfortably, do the
-// cheapest asks come first: a lower minimum can then be afforded at more moments.
-// `knownRates` are the model rates an earlier search read, used if FLOPScan's
-// model list doesn't load this time. `choose(n)` picks a whole number from 0
-// to n - 1; tests pass their own.
-export async function findMiners({ amount, head, wantModel, prefer, keep, now, log, knownRates, choose = randomInt }) {
+// Miners are compared by what a session with them is worth: the compute it
+// would do, in G_n, for each FLOP it takes from the balance. `sizing` says
+// what a session with a miner would lock and do, from the miner's minimum,
+// its calibrated rate and its model's rates: see the watcher's. `share` is
+// the balance divided by the sessions still to come; a lock below it counts
+// as `share`, because FLOP that the remaining sessions can't use up anyway is
+// no saving. So while the balance is plenty, the larger model on the faster
+// miner comes first, and once it is tight, the lower minimum counts as well.
+//
+// Among miners worth about the same, which is taken is left to chance.
+// Otherwise every copy of this script running at the same time would work out
+// the same "best" miner and open with it. Miners in `avoid`, the ones this run
+// already opened with, come after all others. `knownRates` are the model rates
+// an earlier search read, used if FLOPScan's model list doesn't load this
+// time. `choose(n)` picks a whole number from 0 to n - 1; tests pass their own.
+export const plainSizing = ({ minEscrow, rate }) => {
+  const lock = lockFor(minEscrow);
+  return { lock, usual: lock, work: rate ? rate.gnPerToken * (REPLY_TOKENS + 64) : 0 };
+};
+export async function findMiners({ amount, share = 0, sizing = plainSizing, head, wantModel, prefer, keep, avoid = [], now, log, knownRates, choose = randomInt }) {
   const body = await getJson(DIRECTORY, { tries: 3 });
   const listed = (Array.isArray(body) ? body : body.miners ?? body.data ?? []).filter(
     (m) => SS58.test(String(m?.miner)) && ENDPOINT.test(String(m.endpoint ?? "")) && m.ready !== false && m.gasPaused !== true,
@@ -549,6 +599,7 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
   const rates = read.size ? read : knownRates?.size ? knownRates : read;
 
   const candidates = [];
+  const worthOf = (sized) => sized.work / Math.max(sized.lock, share, 0.01);
   let cheapestAsk = null; // the lowest minimum any listed miner asks, whatever we can afford
   for (const m of wanted) {
     let offers = [];
@@ -563,15 +614,19 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
     if (fits.length === 0 || (!first.has(m.miner) && !((Number(m.capacity_free_slots) || 0) > 0))) continue;
     const paid = Math.max(0, ...feed.byMiner.get(m.miner).map((row) => Number(row?.onChainFacts?.recentPaidSettlementAt) || 0));
     const cheapest = flopOf(fits[0]);
-    candidates.push({ m, offers: fits, cheapest, paid, roomy: cheapest <= amount / 2 ? 1 : 0, draw: choose(2 ** 30) });
+    const rate = rates.get(String(fits[0].offer?.modelHash).toLowerCase()) ?? null;
+    // Before a miner's record is read its calibrated rate isn't known, so this is the least a session there would lock and do.
+    const sized = sizing({ minEscrow: cheapest, cap: null, rate });
+    if (sized.lock > amount) continue;
+    candidates.push({ m, offers: fits, cheapest, paid, rate, ...sized, worth: worthOf(sized), draw: choose(2 ** 30) });
   }
-  // Asked for first, then miners paid for a session in the last 30 minutes, then
-  // the ones with room to spare in an order left to chance, then the lowest minimum.
+  // Asked for first, then miners this run hasn't opened with, then miners paid for a
+  // session in the last 30 minutes, then the ones worth most, equals in an order left to chance.
+  const used = new Set(avoid);
   const asked = (c) => (first.has(c.m.miner) ? 1 : 0);
+  const unused = (c) => (used.has(c.m.miner) ? 0 : 1);
   const lately = (c) => (now() - c.paid <= 30 * 60_000 ? 1 : 0);
-  candidates.sort(
-    (a, b) => asked(b) - asked(a) || lately(b) - lately(a) || b.roomy - a.roomy || (a.roomy ? a.draw - b.draw : half(a.cheapest) - half(b.cheapest) || b.paid - a.paid),
-  );
+  candidates.sort((a, b) => asked(b) - asked(a) || unused(b) - unused(a) || lately(b) - lately(a) || step(b.worth) - step(a.worth) || a.draw - b.draw);
   // At most 4 from one operator, so one fleet's bad hour can't use up every check.
   const perOperator = new Map();
   const checked = candidates
@@ -583,17 +638,17 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
     .slice(0, 14);
   const records = await pooled(checked, 4, async (c) => {
     const sessions = (await getJson(`${FLOPSCAN}/api/miners/${c.m.miner}`, { tries: 5 }))?.work?.recentSessions;
-    return { record: recordFrom(sessions, c.cheapest * 0.8, amount * 1.1, now()), cap: capFrom(sessions, now()) };
+    // With the record comes the miner's calibrated rate, and so how much of a document one turn can carry there.
+    const cap = capFrom(sessions, now());
+    const sized = sizing({ minEscrow: c.cheapest, cap, rate: c.rate });
+    return { record: recordFrom(sessions, sized.usual * 0.8, sized.lock * 4, now()), cap, ...sized, worth: worthOf(sized) };
   });
 
   const ranked = checked
-    .map((c, i) => ({ ...c, record: records[i]?.record, cap: records[i]?.cap ?? 0 }))
-    .filter((c) => c.record && goodRecord(c.record))
-    // Among miners with room to spare, the better record first (in steps of a tenth), then chance.
-    .sort(
-      (a, b) =>
-        asked(b) - asked(a) || b.roomy - a.roomy || (a.roomy ? Math.floor(ratio(b) * 10) - Math.floor(ratio(a) * 10) || a.draw - b.draw : half(a.cheapest) - half(b.cheapest) || ratio(b) - ratio(a)),
-    );
+    .map((c, i) => ({ ...c, record: null, cap: 0, ...records[i] }))
+    .filter((c) => c.record && goodRecord(c.record) && c.lock <= amount)
+    // The ones worth most first; among equals the better record (in steps of a tenth), then chance.
+    .sort((a, b) => asked(b) - asked(a) || unused(b) - unused(a) || step(b.worth) - step(a.worth) || Math.floor(ratio(b) * 10) - Math.floor(ratio(a) * 10) || a.draw - b.draw);
 
   const wellFormed = (offer) => HASH.test(String(offer.modelHash)) && [0, 1, 2, 3, 4, 5].includes(Number(offer.precision));
   const named = (m) => ({ miner: m.miner, endpoint: String(m.endpoint).replace(/\/+$/, ""), name: plainName(m.name) });
@@ -724,6 +779,9 @@ const runSession = (pick, amount, prompt) => launch(sessionArgs(pick, amount, pr
 const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB", { hour12: false });
 const x = (level) => `${level < 10 ? level.toFixed(1) : Math.round(level)}x`;
 const flop = (n) => `${n.toFixed(2)} FLOP`;
+const IDLE_MS = 15 * 60_000; // after a settled session, how long to go on looking for a miner that fits what is left
+// A count of G_n to two figures, as in 590,000.
+const workNote = (gn) => Number(gn.toPrecision(2)).toLocaleString("en-US");
 
 export async function watch(cfg, deps) {
   const { node, now, sleep, log } = deps;
@@ -752,7 +810,12 @@ export async function watch(cfg, deps) {
     misses: 0,
     noMinerSaidAt: 0,
     rates: null, // FLOPScan's model rates from the last search that read them
+    done: [], // the sessions of this run that settled
+    used: new Set(), // the miners they were with
+    wish: firstWish(deps.choose), // what the first session locks when the balance allows: see firstWish
+    waitingSince: null, // since when the fee level has been fine but no miner fit the balance
   };
+  const most = cfg.sessions ?? 1; // the most sessions in this run
 
   const refreshAccount = async () => {
     state.account = await readAccount(node, cfg.address);
@@ -764,6 +827,29 @@ export async function watch(cfg, deps) {
   };
   const headNow = () => state.head + Math.round((now() - state.headAt) / 1000); // blocks come once a second
 
+  // The least a session locks now: the first of a run enough for the faucet's refill rule, later ones any miner's minimum.
+  const floorNow = () => Math.max(cfg.minFlop, state.done.length === 0 ? FIRST_LEAST : 0);
+  // What one session with a miner would lock and do. The lock is the miner's
+  // minimum, or ten times what the turn's compute prices at where that is more,
+  // so that the document isn't cut short for the escrow's sake (see documentRoom).
+  // `usual` is the same without the first session's extra. With `cap` null the
+  // miner's rate isn't known yet, and no document is counted.
+  const sizing = ({ minEscrow, cap, rate }) => {
+    const room = rate && cap > 0 && cfg.source?.text ? documentRoom({ cap, gnPerToken: rate.gnPerToken, price: rate.price, escrow: 1e9 }, cfg) : 0;
+    const tokens = room + REPLY_TOKENS + 64;
+    const least = Math.max(minEscrow, rate ? rate.price * rate.gnPerToken * tokens * 10 : 0);
+    return { lock: lockFor(least, floorNow()), usual: lockFor(least, cfg.minFlop), work: rate ? rate.gnPerToken * tokens : 0 };
+  };
+  const sizeOf = (pick) => sizing({ minEscrow: pick.minEscrow, cap: pick.cap, rate: pick.gnPerToken > 0 && pick.price >= 0 ? { gnPerToken: pick.gnPerToken, price: pick.price } : null });
+  // What a session with this miner locks when `affordable` FLOP could be locked.
+  // The first session of a run locks a little more if the balance allows.
+  const lockOf = (pick, affordable) => {
+    const least = sizeOf(pick).lock;
+    if (state.done.length > 0) return least;
+    const wish = Math.max(least, state.wish);
+    return affordable >= wish ? wish : Math.max(least, Math.floor(Math.min(affordable, wish) * 100) / 100);
+  };
+
   // The full search for miners, then FLOP's own offer check on the best ones.
   const lagNow = () => state.realLag ?? state.lag ?? 20;
   const timedLag = (seconds) => Math.max(4, seconds) + 4; // plus looking up the model, signing and getting into a block
@@ -772,17 +858,22 @@ export async function watch(cfg, deps) {
     // The most that could ever be locked: what the balance leaves at a dip a little
     // deeper than any seen lately, with a fast CLI. Asking for too much here costs
     // nothing: a miner whose minimum can't be afforded at the moment is simply not used.
-    const deepest = Math.max(cfg.good, Math.min(...state.levels) * 0.9);
-    const amount = Math.max(cfg.minFlop, escrowFor(state.account.free, deepest, 0, cfg));
+    const deepest = Math.min(...state.levels) * 0.9;
+    const amount = Math.max(floorNow(), escrowFor(state.account.free, deepest, 0, cfg));
     state.planned = amount;
     if (!quiet) log(`Looking for miners whose signed offers ask ${flop(amount)} or less (the most this balance could lock at a deep dip)...`);
-    const picks = await findMiners({ amount, head: headNow(), wantModel: cfg.model, prefer: cfg.prefer, keep: state.picks.map((p) => p.miner), now, log: quiet ? null : log, knownRates: state.rates, choose: deps.choose });
+    const picks = await findMiners({
+      amount, share: amount / Math.max(1, most - state.done.length), sizing, head: headNow(), wantModel: cfg.model, prefer: cfg.prefer,
+      keep: state.picks.map((p) => p.miner).filter((miner) => !state.used.has(miner)), avoid: [...state.used],
+      now, log: quiet ? null : log, knownRates: state.rates, choose: deps.choose,
+    });
     if (picks.rates?.size) state.rates = picks.rates;
     let confirmed = 0;
     let slowest = 0;
     for (const pick of picks) {
-      if (confirmed >= 2) break; // two confirmed miners are enough
-      const check = await deps.cliOffers(pick, Math.max(pick.minEscrow, amount));
+      if (confirmed >= (most > 1 ? 3 : 2)) break; // enough confirmed miners: one to open with and a spare, or two when more sessions follow
+      // Asked about what a session would lock, so an offer at the miner's minimum has to be there.
+      const check = await deps.cliOffers(pick, sizeOf(pick).lock);
       const text = `${check.stdout}\n${check.stderr}`;
       if (/RUNTIME_INCOMPATIBLE/.test(text)) throw Object.assign(new Error("FLOP upgraded the network and this CLI is too old. Update the toolkit, then start again. Nothing was spent."), { fatal: true });
       const answer = parseJson(check.stdout);
@@ -819,7 +910,7 @@ export async function watch(cfg, deps) {
   // The quick re-check of the miners already chosen: offers and live proof.
   const refreshFresh = async () => {
     state.freshAt = now();
-    for (const pick of state.picks.slice(0, 2)) {
+    for (const pick of state.picks.slice(0, 3)) {
       const [offers, proof] = await Promise.all([fittingOffers(pick.miner, state.planned, headNow()).catch(() => null), proves(pick, new Set([pick.enclaveKey])).catch(() => null)]);
       if (offers === null) continue; // the offer feed didn't answer; keep the last result
       const mine = usable(offers, pick);
@@ -845,7 +936,7 @@ export async function watch(cfg, deps) {
 
   // Confirmed by FLOP's CLI in the last full search, and re-proved within the last 90 seconds.
   const readyPicks = () => state.picks.filter((p) => p.fitting > 0 && now() - p.checkedAt <= 90_000 && (state.cooling.get(p.miner) ?? 0) <= now());
-  const needOf = (ready) => (ready.length ? Math.min(...ready.map((p) => p.minEscrow)) : 0);
+  const needOf = (ready) => (ready.length ? Math.min(...ready.map((p) => sizeOf(p).lock)) : 0);
 
   // Other sessions use up a miner's signed offers within seconds, so the feed
   // gets one more look just before an open. True or false when it answers
@@ -913,9 +1004,10 @@ export async function watch(cfg, deps) {
   const lag = lagNow();
   const ready = state.picks;
   // With no miner ready yet, plan by the lowest minimum any listed miner asks.
-  const need = ready.length ? needOf(ready) : state.cheapestAsk ?? 0;
-  const least = Math.max(cfg.minFlop, need);
-  const whose = ready.length ? "a ready miner takes" : state.cheapestAsk ? "any listed miner asks" : "worth opening";
+  const asks = ready.length ? Math.min(...ready.map((p) => p.minEscrow)) : state.cheapestAsk ?? 0;
+  const need = ready.length ? needOf(ready) : lockFor(asks, floorNow());
+  const least = need;
+  const whose = least > lockFor(asks) + 1e-9 ? "a session would lock here" : ready.length ? "a ready miner takes" : state.cheapestAsk ? "any listed miner asks" : "worth opening";
   const dip = targetLevel(state.levels, (cfg.deadline - now()) / 1000, cfg);
   const afford = levelFor(state.account.free, least, lag, cfg);
   const targetNow = Math.min(dip, afford);
@@ -935,7 +1027,20 @@ export async function watch(cfg, deps) {
     `Miner         ${ready.length ? ready.map((p) => `${p.name} (asks ${flop(p.minEscrow)} or more, ${p.record.settled} of ${p.record.judged} recent sessions settled, ${p.slug})`).join("; ") : "none ready yet; it keeps looking"}`,
     `CLI delay     about ${Math.round(lag)} s from start to open${state.timed ? "" : " (a guess: FLOP's CLI could not be timed)"}`,
   ];
-  const firstPrompt = ready[0] ? promptOf(ready[0], plannedNow) : null;
+  // The miner the first session would go to, and what it would lock there.
+  const could = lowNow ? plannedNow : planned;
+  const firstPick = ready.find((p) => lockOf(p, could) <= could) ?? ready[0] ?? null;
+  const lock = firstPick ? lockOf(firstPick, could) : least;
+  const firstPrompt = firstPick ? promptOf(firstPick, lock) : null;
+  // About how many sessions the balance covers at the ready miners' minimums.
+  const usual = ready.length ? Math.min(...ready.map((p) => sizeOf(p).usual)) : lockFor(asks, cfg.minFlop);
+  const later = usual + OPEN_FEE * likelyLevel(levelNow, lag);
+  const covered = could >= lock ? 1 + Math.max(0, Math.floor((could - lock) / later)) : 0;
+  const escrowLines = [
+    `Escrow        ${flop(lock)} for the first session${most > 1 ? `, then what each miner asks: ${flop(usual)} with the ones ready now` : ""} (paid out when the session settles)`,
+    "              A session counts for its verified compute, not its escrow, so no more than needed is locked.",
+    ...(most > 1 ? [`Sessions      up to ${most}, one after another, each with a different miner where it can${covered > 0 && ready.length ? `; this balance covers about ${Math.min(most, covered)}` : ""}`] : []),
+  ];
   plan.push(`Fee level     ${x(levelNow)} now`);
   if (targetNow <= 0) {
     plan.push(`Goes when     never with this balance: ${flop(least)} is the least ${whose}, and the fee has to fit on top of that`);
@@ -950,9 +1055,9 @@ export async function watch(cfg, deps) {
       plan.push(
         `Goes when     the fee level is ${x(targetNow)} or lower and not climbing: it is now${ready.length ? "" : ", so it goes once a miner is ready"}`,
         `              ${reason}`,
-        `Fee           about ${flop(OPEN_FEE * likelyLevel(levelNow, lag))} if it opens at this level`,
+        `Fee           about ${flop(OPEN_FEE * likelyLevel(levelNow, lag))} a session if it opens at this level`,
         `              ${flop(OPEN_FEE * worstLevel(levelNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
-        `Escrow        ${flop(plannedNow)} at this level, less if the level rises first (paid to the miner when the session settles)`,
+        ...escrowLines,
       );
     } else {
       plan.push(
@@ -961,22 +1066,27 @@ export async function watch(cfg, deps) {
         times > 0
           ? `              the level was that low at least ${times} time${times === 1 ? "" : "s"} in the last ${cfg.lookbackHours} hours`
           : `              the level has NOT been that low in the last ${cfg.lookbackHours} hours, so this may not find a moment`,
-        `Fee           an open started at ${x(targetNow)} should land near ${x(likelyLevel(targetNow, lag))}: about ${flop(OPEN_FEE * likelyLevel(targetNow, lag))}`,
+        `Fee           an open started at ${x(targetNow)} should land near ${x(likelyLevel(targetNow, lag))}: about ${flop(OPEN_FEE * likelyLevel(targetNow, lag))} a session`,
         `              ${flop(OPEN_FEE * worstLevel(targetNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
-        `Escrow        ${flop(planned)} at ${x(targetNow)}, more if the dip is deeper (paid to the miner when the session settles)`,
+        ...escrowLines,
       );
     }
-    if (firstPrompt) plan.push(`Prompt        ${promptNote(firstPrompt)}, and a reply of up to ${REPLY_TOKENS} tokens`);
+    if (firstPrompt) {
+      plan.push(`Prompt        ${promptNote(firstPrompt)}, and a reply of up to ${REPLY_TOKENS} tokens`);
+      // The token count is a cautious one and the reply may end early, so this is the most it comes to.
+      if (firstPick.gnPerToken > 0) plan.push(`Work          up to about ${workNote(firstPick.gnPerToken * (firstPrompt.tokens + REPLY_TOKENS))} G_n of verified compute with ${firstPick.name} (${firstPick.gnPerToken} G_n a token)`);
+    }
   }
   if (cfg.capped) plan.push(`Note          --max-level is treated as ${CLI_CEILING}: FLOP's CLI refuses to open above that.`);
   if (cfg.documentUnused) plan.push("Note          --document only applies with --prompt-file. This session asks a short question.");
-  plan.push("Limits        ONE session. Signed offers only. It stops after any failed attempt that costs FLOP.", "");
+  else if (!cfg.source?.text) plan.push("Note          No --prompt-file, so each session asks one short question. A session does far more verified compute when the model reads a long text of yours.");
+  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. It stops after any failed attempt that costs FLOP.`, "");
   for (const line of plan) log(line, { plain: true });
 
   if (cfg.dryRun) {
-    if (ready[0] && targetNow > 0) log(`Dry run: at the right moment it would run\n  npm run flop -- ${sessionArgs(ready[0], plannedNow, `<the prompt: ${promptNote(firstPrompt)}>`).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`, { plain: true });
+    if (firstPick && targetNow > 0) log(`Dry run: at the right moment it would run\n  npm run flop -- ${sessionArgs(firstPick, lock, `<the prompt: ${promptNote(firstPrompt)}>`).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`, { plain: true });
     log("Dry run finished. Nothing was spent.");
-    return { status: "dry-run", ready: ready.length, lag, timed: state.timed, target: targetNow, planned, times, level: levelNow, plannedNow };
+    return { status: "dry-run", ready: ready.length, lag, timed: state.timed, target: targetNow, planned, times, level: levelNow, plannedNow, lock, covered };
   }
   if (!(await deps.confirm())) {
     log("Not started. Nothing was spent.");
@@ -1014,17 +1124,19 @@ export async function watch(cfg, deps) {
     state.lowest = Math.min(state.lowest, level);
 
     const readyNow = readyPicks();
-    const verdict = decide({ level, previous: state.previous, levels: state.levels, secondsLeft: (cfg.deadline - tick) / 1000, balance: state.account.free, lag: lagNow(), cfg, need: needOf(readyNow) });
+    const verdict = decide({ level, previous: state.previous, levels: state.levels, secondsLeft: (cfg.deadline - tick) / 1000, balance: state.account.free, lag: lagNow(), cfg, need: needOf(readyNow), floor: floorNow() });
     state.previous = level;
     state.target = verdict.target;
 
     if (verdict.go) {
-      // Of the ready miners this escrow satisfies: one asked for with --prefer, else the best record.
+      // Of the ready miners whose lock the balance covers: one asked for with --prefer, then
+      // one this run hasn't opened with, in the order the search ranked them.
       const asked = (p) => (cfg.prefer.includes(p.miner) ? 1 : 0);
-      const fits = readyNow.filter((p) => p.minEscrow <= verdict.amount).sort((a, b) => asked(b) - asked(a) || ratio(b) - ratio(a));
+      const used = (p) => (state.used.has(p.miner) ? 1 : 0);
+      const fits = readyNow.filter((p) => lockOf(p, verdict.amount) <= verdict.amount).sort((a, b) => asked(b) - asked(a) || used(a) - used(b));
       let pick = null;
       for (const candidate of fits.slice(0, 2)) {
-        if ((await stillOffered(candidate, verdict.amount)) === false) {
+        if ((await stillOffered(candidate, lockOf(candidate, verdict.amount))) === false) {
           candidate.fitting = 0; // not ready again until the next re-check finds an offer
           log(`${candidate.name}'s signed offer was taken a moment ago. Nothing was sent.`);
           continue;
@@ -1033,8 +1145,35 @@ export async function watch(cfg, deps) {
         break;
       }
       if (pick) {
-        const outcome = await attempt(pick, verdict.amount, level);
-        if (outcome.done) return outcome;
+        state.waitingSince = null;
+        const outcome = await attempt(pick, lockOf(pick, verdict.amount), level);
+        if (outcome.status === "settled") {
+          state.done.push(outcome);
+          state.used.add(pick.miner);
+          state.attempts = 0; // attempts are counted for each session
+          await refreshAccount().catch(() => {});
+          const why = enough();
+          if (why) return finished(why);
+          log(`Session ${state.done.length} of up to ${most} is done. Nothing is locked until it says a session is starting.`);
+          // The other miners confirmed in the last search get a fresh look at their offers and proof.
+          // Only when none of them is ready does the whole search run again: it reads FLOP's entire offer feed.
+          while (state.searching || state.busy) await sleep(500);
+          state.searching = true;
+          try {
+            state.picks = state.picks.filter((p) => !state.used.has(p.miner));
+            if (state.picks.length) await refreshFresh().catch(() => {});
+            if (readyPicks().length === 0) await refreshPicks(false);
+          } catch (error) {
+            if (error?.fatal) throw error;
+            log(`The search for the next miner failed (${clean(error?.message, 160)}). It will be tried again.`);
+          } finally {
+            state.searching = false;
+          }
+          state.previous = null;
+          state.lastTick = now(); // the session and the search took time on purpose
+          continue;
+        }
+        if (outcome.done) return closing(outcome);
         await refreshAccount().catch(() => {});
         state.previous = null;
       } else if (fits.length) {
@@ -1046,7 +1185,16 @@ export async function watch(cfg, deps) {
           log(`Fee level ${x(level)} is low enough, but no miner is confirmed ready right now. Still looking.`);
         }
         if (tick - state.picksAt > 60_000) background("searching", () => refreshPicks(true));
+        state.waitingSince ??= tick;
       }
+    } else if (/balance/.test(verdict.why)) {
+      state.waitingSince ??= tick; // the ready miners ask more than the balance covers
+    } else {
+      state.waitingSince = null; // waiting for the fee level, which the deadline bounds
+    }
+    // Once a session has settled, the rest of the balance isn't worth hours of waiting for a miner that fits it.
+    if (state.done.length && state.waitingSince !== null && tick - state.waitingSince > IDLE_MS) {
+      return finished(`no miner that the balance left covers has been ready for ${IDLE_MS / 60_000} minutes`);
     }
 
     if (tick - state.picksAt > 600_000 || (state.picks.length === 0 && tick - state.picksAt > 120_000)) background("searching", () => refreshPicks(true));
@@ -1060,8 +1208,39 @@ export async function watch(cfg, deps) {
     }
     await sleep(1000);
   }
+  if (state.done.length) return finished("time is up");
   log(`Time is up and no moment was good enough (lowest fee level seen ${x(state.lowest)}${state.target > 0 ? `, needed ${x(state.target)} with a miner ready` : ""}). Nothing was spent.`);
   return { status: "no-dip" };
+
+  // ---- between sessions, and at the end ----
+  // Why the run ends after the session just settled, or null if another can follow.
+  function enough() {
+    if (state.done.length >= most) return most > 1 ? `that was the last of the ${most} sessions asked for` : "one session was asked for";
+    // The least another session would lock, and whether the balance covers it at the lowest fee level there is.
+    const least = lockFor(state.cheapestAsk ?? 0, floorNow());
+    if (escrowFor(state.account.free, Math.min(1, ...state.levels), lagNow(), cfg) < least) {
+      return `the balance left can't cover another: ${flop(least)} is the least ${state.cheapestAsk === null ? "worth opening" : "any listed miner asks"}, and the fee and the ${flop(cfg.keep)} kept in the wallet come on top`;
+    }
+    if (now() >= cfg.deadline) return "time is up";
+    return null;
+  }
+  // The result of a run in which at least one session settled.
+  function finished(why) {
+    const total = (key) => state.done.reduce((sum, s) => sum + (Number(s[key]) || 0), 0);
+    if (most > 1) {
+      const gn = total("gn");
+      log(`Finished: ${state.done.length} session${state.done.length === 1 ? "" : "s"} settled, ${flop(total("amount"))} locked and paid out, ${flop(Math.max(0, total("fee")))} in fees${gn > 0 ? `, ${gn.toLocaleString("en-US")} G_n of verified compute in all` : ""}. It ends here because ${why}.`);
+    }
+    return { ...state.done.at(-1), done: true, status: "settled", count: state.done.length, all: state.done, why };
+  }
+  // The result of a run that a failed attempt ended.
+  function closing(outcome) {
+    if (state.done.length === 0) return outcome;
+    // Attempts that sent nothing cost nothing, so the sessions before them stand as the run's result.
+    if (outcome.reason === "attempts") return finished(`${cfg.maxAttempts} attempts in a row sent nothing`);
+    log(`Before this, ${state.done.length} session${state.done.length === 1 ? "" : "s"} of this run settled.`);
+    return { ...outcome, count: state.done.length, all: state.done };
+  }
 
   // ---- one attempt ----
   async function attempt(pick, amount, level) {
@@ -1071,7 +1250,7 @@ export async function watch(cfg, deps) {
     const startedAt = now();
     const asking = promptOf(pick, amount);
     const session = deps.runSession(pick, amount, asking.prompt);
-    log(`SESSION STARTING at fee level ${x(level)}: ${flop(amount)} to ${pick.name} (${pick.slug}), with ${promptNote(asking)}.`);
+    log(`SESSION STARTING at fee level ${x(level)}: ${flop(amount)} to ${pick.name} (${pick.slug}), with ${promptNote(asking)}.${most > 1 ? ` Session ${state.done.length + 1} of up to ${most}.` : ""}`);
     log("Do not press Ctrl+C or close this window until it prints the result. That can take 25 minutes if the miner fails.");
     let landed = null; // when our open got into a block, seen as the account's nonce going up
     let lastLevel = level;
@@ -1133,7 +1312,7 @@ export async function watch(cfg, deps) {
       log(`That attempt sent nothing and cost nothing (${message}).`);
       if (!overCeiling) state.cooling.set(pick.miner, now() + 600_000);
       if (state.attempts >= cfg.maxAttempts) {
-        log(`Stopping after ${state.attempts} attempts. Nothing was spent.`);
+        log(`Stopping after ${state.attempts} attempts${state.done.length ? " in a row that sent nothing. Nothing more was spent." : ". Nothing was spent."}`);
         return { done: true, status: "stopped", reason: "attempts" };
       }
       log("Watching for the next dip.");
@@ -1240,6 +1419,8 @@ async function main() {
     if (!source.text) stop("The file given to --prompt-file is empty.");
   }
   const maxLevel = numberOption("--max-level", CLI_CEILING, 1, 5000);
+  const sessions = numberOption("--sessions", 20, 1, 40);
+  if (!Number.isInteger(sessions)) stop("--sessions must be a whole number from 1 to 40.");
 
   const cfg = {
     address,
@@ -1250,11 +1431,12 @@ async function main() {
     share: 0.03, // a level in the lowest 3% of recent readings counts as a dip
     patienceMin: 3, // the last minutes, when anything up to maxLevel is taken
     keep: 0.3, // FLOP always left in the wallet
-    minFlop: numberOption("--min-flop", 3, 0.65, 1000),
-    maxFlop: numberOption("--max-flop", 1000, 0.65, 1000),
+    minFlop: numberOption("--min-flop", 0.05, 0.05, 1000), // never lock less than this in a session
+    maxFlop: numberOption("--max-flop", 1000, 0.05, 1000), // miners whose minimum is above this are left out
+    sessions,
     lookbackHours: 3,
     source,
-    documentTokens: numberOption("--document", 1500, 0, 3000), // the most tokens of the prompt file a session sends
+    documentTokens: numberOption("--document", 9000, 0, 9000), // the most tokens of the prompt file a session sends
     documentUnused: process.argv.includes("--document") && source === null,
     settleSeconds: 60, // a session's work has to be settleable within this long: see documentRoom
     maxAttempts: 4,
@@ -1281,7 +1463,7 @@ async function main() {
       console.log("\nA session is in progress, so this is not stopping. The CLI has to keep running to settle or refund it.");
       return;
     }
-    console.log("\nStopped. Nothing was spent.");
+    console.log("\nStopped. No session is in progress, so nothing more is spent.");
     process.exit(130);
   });
 

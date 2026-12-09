@@ -1,6 +1,6 @@
 # FLOP Testnet Toolkit
 
-Security-first command-line scripts for using a wallet on the **FLOP Labs Testnet**, a decentralized network where independent miners sell verified LLM inference. They claim Testnet FLOP from the faucet, find a miner that is serving right now, and run a paid inference session that settles on-chain, by hand or by itself at a moment when the network's fees dip. Everything goes through FLOP's official CLI and your own wallet file: no AI agent, no API keys, no other services.
+Security-first command-line scripts for using a wallet on the **FLOP Labs Testnet**, a decentralized network where independent miners sell verified LLM inference. They claim Testnet FLOP from the faucet, find miners that are serving right now, and run paid inference sessions that settle on-chain, by hand or by themselves at a moment when the network's fees are low. Everything goes through FLOP's official CLI and your own wallet file: no AI agent, no API keys, no other services.
 
 Node.js 22 · FLOP CLI 0.11.1 · no other accounts needed
 
@@ -14,7 +14,7 @@ Node.js 22 · FLOP CLI 0.11.1 · no other accounts needed
 - **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. The faucet pays from a queue, so a payment can land after an answer that was unclear or never came: before each attempt the helper reads the balance from FLOP's public node and stops as soon as a payment has arrived. On a cooldown, it reports the exact time the wallet can claim again.
 - **A live miner scout.** It reads the last 30 minutes of channel activity on FLOPScan and derives each channel's ID (BLAKE2b-256) to match opens with settlements and refunds. It prefers miners settling signed offers of your size and holding a live offer you can use. For force-opens, it judges miners only on force-opens: whether they accepted, settled or refused. It also reads the network's fee level and checks the best endpoints live: each has to answer a fresh challenge with a proof signed by the session key its own signed offers name. Then it prints a ready command and a backup, built only from values that have the shape of an address, an https endpoint and a model name. It is read-only and never touches the wallet.
 
-- **A session that opens itself when fees dip.** The fee to open a session follows the network's fee level, which swings several-fold every minute or two. `npm run auto` reads that level once a second and, when it dips, starts one session through a miner's signed offer. It sizes the escrow so that a late landing can't make the open fail, confirms the miner with FLOP's own offer check first, and stops after any failure that costs FLOP. The session asks one short question, or has the model read part of a text file of yours. It never reads the password: it starts the same launcher command you would type.
+- **Sessions that open themselves, sized for the compute they do.** A session counts for the compute its miner verifiably did, and for no more than its escrow. So `npm run auto` locks each miner's minimum and no more, and runs sessions one after another, each with a different miner where it can, while the balance lasts. It prefers miners that do the most compute for each FLOP locked, has the model read a long part of a text file of yours, opens when the network's fee level is low, keeps back enough that a late landing can't make an open fail, confirms each miner with FLOP's own offer check first, and stops after any failure that costs FLOP. It never reads the password: it starts the same launcher command you would type.
 
 ## How a paid session works
 
@@ -39,6 +39,27 @@ The CLI locks the escrow in an on-chain channel with one miner, sends one prompt
 When the network is busy, fees rise, and some miners refuse a session after accepting a force-open if the escrow doesn't cover their own fees. The escrow then stays locked until the channel times out, about 20 minutes. Signed offers avoid this, so the scout tries them first and warns when a force-open looks risky at the current fee level.
 
 If anything fails after the channel opens, the CLI reclaims the escrow itself once the channel's lifetime (`--max-duration`, 1,200 seconds by default) has passed, as long as it keeps running.
+
+## What a session counts for
+
+On 9 Dec 2026 FLOP Labs said that a session counts for the lower of two amounts: its escrow, and the compute the miner verifiably did, in G_n, at the network's fixed price. It said the same rule is applied to sessions that settled before that day. FLOPScan lists the price as 0.00000002 FLOP for one G_n, the same for every model, and each model's G_n per token: 4 for the smallest model on Testnet that day, 66 for the largest.
+
+Some sums show what that means:
+
+| Session | Compute | At the fixed price |
+|---|---|---|
+| A short question and a 256-token reply, smallest model | about 1,000 G_n | 0.00002 FLOP |
+| The same on the largest model | about 17,000 G_n | 0.0003 FLOP |
+| About 7,000 tokens read and 256 written, largest model | about 480,000 G_n | 0.01 FLOP |
+
+Every one of these is far below the minimum escrow most miners ask, which was 0.5 FLOP or more that day. So the escrow is not what limits a session, and FLOP locked above the miner's minimum adds nothing. What adds is compute: more tokens, on a larger model, in more sessions. The busiest sessions on the network that day did 10 to 20 million G_n each over about 15 minutes, which takes many turns in one channel; FLOP's CLI `session run`, which this toolkit uses, does one turn a session.
+
+`npm run auto` is built around this since 0.4.3:
+
+- **It locks the miner's minimum and no more.** The rest of the balance stays in the wallet for the next session. (Where a miner asks next to nothing it locks a little more, so that the text still fits: see step 5 below.)
+- **It runs several sessions in one go,** up to 20 (`--sessions N`, at most 40), each with a different miner where it can, until the balance can't cover another.
+- **It prefers the miners where a session does the most compute:** a larger model on a fast miner, and, once the balance is tight for the sessions still to come, a lower minimum.
+- **With `--prompt-file`, the model reads up to about 27,000 characters of a text of yours** in each session. Reading is metered like writing, and a miner reads thousands of tokens in the time it writes a few dozen. Without a file a session asks one short question, which is a few hundred tokens of compute.
 
 ## Fees, and why the second you start matters
 
@@ -71,16 +92,17 @@ npm run auto                # shows the plan, asks for "yes", then watches for u
 What it does:
 
 1. **Reads the fee level once a second** from FLOP's public node, plus the last 3 hours of history, to learn what a dip looks like right now.
-2. **Keeps a miner ready.** It reads every live signed offer from FLOP's offer feed and keeps the listed miners whose minimum the balance could meet at a deep dip. Which of them it looks at is left to chance whenever a miner's minimum is at most half of what could be locked, so that two copies of this script running at the same moment don't work out the same miner; among those, a better record still comes first. When minimums are tight for the balance, the cheapest come first, because a lower minimum can be afforded at more moments. A miner also needs at least 9 in 10 recent sessions of that size settled and a live proof: its endpoint has to answer a fresh challenge, signed by the session key that its own signed offers name. Then it asks FLOP's own CLI (`session offers`, which needs no wallet) whether the miner has unused offers, all naming that key; the CLI checks each offer's signature at a finalized block. That call is also timed, to estimate how long the CLI takes to get an open into a block.
-3. **Goes on a dip.** When the level is in the lowest 3% of recent readings and not climbing, it starts one session straight away. If a ready miner's minimum only fits beside the worst-case fee at a lower level than that, it waits for that level instead. It gets less picky as the window runs out, but never goes above `--max-level` or beyond what the balance covers. `--max-level` is 50x by default and at most, because FLOP's CLI refuses to open above that. The plan it prints first says at what level it will go and how often the last 3 hours were that low.
+2. **Keeps a miner ready.** It reads every live signed offer from FLOP's offer feed and keeps the listed miners whose minimum the balance could meet. It compares them by what a session is worth there: the compute it would do, for each FLOP it takes from the balance. The compute is the model's G_n per token times the tokens one turn can carry on that miner. The FLOP is what the session would lock, but never less than the balance divided by the sessions still to come: FLOP the remaining sessions couldn't use up anyway is no saving. So while the balance is plenty, the larger model on the faster miner comes first, and once it is tight, a lower minimum counts as well. Miners worth about the same (within about 40%) count as equals, and which of them it takes is left to chance, so that two copies of this script running at the same moment don't work out the same miner; among equals, a better record still comes first. Miners this run already opened with come last. A miner also needs at least 9 in 10 recent sessions of about that size settled and a live proof: its endpoint has to answer a fresh challenge, signed by the session key that its own signed offers name. Then it asks FLOP's own CLI (`session offers`, which needs no wallet) whether the miner has unused offers, all naming that key; the CLI checks each offer's signature at a finalized block. That call is also timed, to estimate how long the CLI takes to get an open into a block.
+3. **Goes on a dip.** When the level is in the lowest 3% of recent readings and not climbing, it starts a session straight away. A level of 30x or lower always counts as low enough. If a ready miner's minimum only fits beside the worst-case fee at a lower level than that, it waits for that level instead. It gets less picky as the window runs out, but never goes above `--max-level` or beyond what the balance covers. `--max-level` is 50x by default and at most, because FLOP's CLI refuses to open above that. The plan it prints first says at what level it will go and how often the last 3 hours were that low.
 4. **Looks at the offer once more.** Other sessions use up a miner's signed offers within seconds. Just before it opens, it reads that miner's offers again and moves on to the next miner if they are gone.
-5. **Sizes the escrow for a late landing.** It keeps back the fee at the level the open could reach if it landed 15 seconds later than expected, plus 0.3 FLOP. What isn't spent stays in the wallet.
-6. **Gives the model something to read.** See the next section.
-7. **Reports and stops.** It prints when the open landed, at what level, the fee paid, and the compute FLOPScan credits to the session. After any failure that costs FLOP, or any result it doesn't recognise, it stops. A failure where the CLI itself says nothing was submitted is retried on a later dip with another miner, and so is the CLI refusing because the level passed 50x. If the CLI ends without a clear result, it looks the channel up on FLOPScan and says what it finds there: settled, still open, or refunded.
+5. **Locks the miner's minimum.** The escrow is the minimum in the miner's signed offer, rounded up to a hundredth of a FLOP. Where a miner asks very little, it is ten times what the turn's compute prices at instead, so that the document is never cut short for the escrow's sake. The first session of a run locks at least 0.60 FLOP, and up to 0.72 when the balance allows, the exact figure drawn for each run. FLOP's faucet refills a wallet that paid miners 0.5 FLOP or more since its last grant, and a miner is paid 85% of the escrow, so one session is then enough for the next refill. Beside the escrow it keeps back the fee at the level the open could reach if it landed 15 seconds later than expected, plus 0.3 FLOP.
+6. **Gives the model something to read.** See "What a session asks".
+7. **Reports, and goes on to the next session.** It prints when the open landed, at what level, the fee paid, and the compute FLOPScan credits to the session. Then it takes a fresh look at the other miners its last search confirmed, or searches again when none of them is ready, and opens the next session. A failure where the CLI itself says nothing was submitted is retried on a later dip with another miner, and so is the CLI refusing because the level passed 50x. If the CLI ends without a clear result, it looks the channel up on FLOPScan and says what it finds there: settled, still open, or refunded.
+8. **Stops.** After any failure that costs FLOP, or any result it doesn't recognise, it stops at once, whatever is left. Otherwise it ends when the sessions asked for are done, when the balance can't cover another, when no miner that fits what is left has been ready for 15 minutes, or when the time is up, and it prints the totals: sessions, FLOP locked and paid out, fees, and compute.
 
-It runs one session and exits. Leave its window open and the computer awake: once it says a session is starting, FLOP's CLI has to keep running to settle or refund it. Everything it prints also goes to `auto.log`.
+Leave its window open and the computer awake: once it says a session is starting, FLOP's CLI has to keep running to settle or refund it. Between sessions, Ctrl+C stops it without cost. Everything it prints also goes to `auto.log`.
 
-Options: `--hours N` or `--until HH:MM` for the window, `--max-level`, `--max-flop`, `--min-flop`, `--model`, `--prefer <miner>[,<miner>]`, `--document N`, `--prompt-file <path>`, `--yes`.
+Options: `--hours N` or `--until HH:MM` for the window, `--sessions N`, `--prompt-file <path>`, `--document N`, `--max-level`, `--max-flop` (leave out miners whose minimum is above this), `--min-flop` (never lock less than this), `--model`, `--prefer <miner>[,<miner>]`, `--yes`.
 
 ## What a session asks
 
@@ -89,8 +111,10 @@ A session sends one prompt and gets one reply. A cooperative settlement pays the
 - **The reply stays at 256 tokens.** FLOP's CLI gives a reply 60 seconds, and going over fails the session after the escrow is locked. In 46 settled sessions sampled on 7 Dec, a reply of that length took 7 seconds typically and up to 39.
 - **By default the prompt is one short question.** It is put together at random from 40 everyday subjects, five ways of asking and four endings: 1,280 questions in all, so sessions seldom send the same text.
 - **Nothing from this project is ever sent.** Up to 0.4.1 the default prompt was part of this README. That text is public, so the miner serving a session could look it up and tell which program the wallet runs. A session now sends the short question, or text of your own, and nothing else.
-- **With `--prompt-file <path>` the model reads part of a text file of yours.** Compute is metered per token, read or written, at the same rate, and reading a few thousand tokens takes a miner a second or two, so a document gives the miner more work for the same escrow. For each session the script picks at random the paragraph the excerpt starts at, where in the last tenth of the room it ends, one of ten tasks (summarize it, outline it, write an FAQ and so on), the number in it ("in 4 bullet points") and a closing note. The excerpt goes between two marker lines, ends at the end of a line and never in an open code block, so the model answers the task instead of carrying on the text. The miner can read whatever is sent, so the file should hold nothing private and nothing published under your name.
-- **The document is sized for the miner.** A channel can settle work only as fast as the miner's calibrated rate, and not at all once its 20 minutes are up. The script reads that rate from the miner's recent channels on FLOPScan, and the model's compute per token and price from FLOPScan's model list. It then sends at most what the channel could settle within 60 seconds, a twentieth of its lifetime, and at most 1,500 tokens (`--document N` changes that, up to 3,000). If any of those figures is missing, or the channel has too little room, it asks the short question instead, and the plan and the start of the session say why. FLOPScan's model list is asked for up to five times, and if it still doesn't load, the one from the last search is used.
+- **With `--prompt-file <path>` the model reads part of a text file of yours.** Compute is metered per token, read or written, and reading a few thousand tokens takes a miner a second or two, so this is where nearly all of a session's compute comes from. Any long text in plain prose will do: the longer the file, the more the excerpts differ from one session to the next, and up to 400,000 characters of it are used. For each session the script picks at random the paragraph the excerpt starts at, where in the last tenth of the room it ends, one of ten tasks (summarize it, outline it, write an FAQ and so on), the number in it ("in 4 bullet points") and a closing note. The excerpt goes between two marker lines, ends at the end of a line and never in an open code block, so the model answers the task instead of carrying on the text. The miner can read whatever is sent, so the file should hold nothing private and nothing published under your name.
+- **The document is sized for the miner.** A channel can settle work only as fast as the miner's calibrated rate, and not at all once its 20 minutes are up. The script reads that rate from the miner's recent channels on FLOPScan, and the model's compute per token and price from FLOPScan's model list. It then sends at most what the channel could settle within 60 seconds, a twentieth of its lifetime, and at most 9,000 tokens (`--document N` lowers that). If any of those figures is missing, or the channel has too little room, it asks the short question instead, and the plan and the start of the session say why. FLOPScan's model list is asked for up to five times, and if it still doesn't load, the one from the last search is used.
+
+- **How much fits.** The script counts tokens cautiously, one for every 3 plain characters and two for every other character, so 9,000 tokens are about 27,000 characters of English and usually about 7,000 real tokens. Two limits stand behind that figure. The prompt is one command-line argument, and Windows allows 32,767 characters for a whole command line, so a prompt is kept to 30,000, with quotes and backslashes counted twice. And FLOP's published serving limits (`releases.json`) allow at least 16,384 tokens of prompt and reply for every model they list. Text made mostly of digits or symbols can come to more real tokens than the count allows for, so ordinary prose is the safe choice.
 
 ## Tested live on FLOP Testnet
 
@@ -116,13 +140,15 @@ The auto-session's decision code was replayed against 13 hours of real fee level
 
 That was a calm stretch. In the six hours after it the typical level was about 390x and miners asked 4.5 FLOP or more. The same replay over 24 two-hour windows that started in and around the afternoon stretch with almost no dips, with a 4.5 FLOP minimum, waited far longer: typically about an hour and up to two, for an average fee of 1.4 to 2.1 FLOP against about 4.9 FLOP at a random moment. With a 20-second CLI delay, 4 of 24 two-hour windows found no moment at all; every three-hour window found one.
 
-The rest of the auto-session was tested against stand-ins for the node, the public pages and the CLI: settling on a dip, no dip, free failures retried on another miner, refunds, an escrow that stays locked, an outdated CLI, a slow CLI, a node that drops out, and a key press of Ctrl+C during a session. Since 0.4.0 the stand-in miners sign their proofs with real keys, and the tests add: forged, stale and oversized proofs, a proof for another account or model, an offer taken just before the open, a result the CLI loses but FLOPScan has, the CLI's 50x refusal, and the sizing of the document. The proof check was also run on two real proofs from a Testnet miner, one of each version, and on ten wrong variants of each. Its balance reader was checked against FLOP's public node and its commands against CLI 0.11.1. Since 0.4.2 the tests add: the plan when fees are calm, the default short question, the choice among suitable miners being left to chance, and the faucet helper's loop against a stand-in faucet and balance, including a payment that lands after an uncertain answer.
+The rest of the auto-session was tested against stand-ins for the node, the public pages and the CLI: settling on a dip, no dip, free failures retried on another miner, refunds, an escrow that stays locked, an outdated CLI, a slow CLI, a node that drops out, and a key press of Ctrl+C during a session. Since 0.4.0 the stand-in miners sign their proofs with real keys, and the tests add: forged, stale and oversized proofs, a proof for another account or model, an offer taken just before the open, a result the CLI loses but FLOPScan has, the CLI's 50x refusal, and the sizing of the document. The proof check was also run on two real proofs from a Testnet miner, one of each version, and on ten wrong variants of each. Its balance reader was checked against FLOP's public node and its commands against CLI 0.11.1. Since 0.4.2 the tests add: the plan when fees are calm, the default short question, the choice among suitable miners being left to chance, and the faucet helper's loop against a stand-in faucet and balance, including a payment that lands after an uncertain answer. Since 0.4.3 they add: several sessions in one run, each at its miner's minimum and with another miner; a balance that runs out; the first session's lock; a failure in a later session; free failures after a settled one; no fitting miner for what is left; time running out between sessions; the order of miners by compute and by what a session takes from the balance; the lock where a miner asks next to nothing; and prompts of 9,000 tokens, including a text full of quotes that has to be cut to fit a command line.
 
 On 7 Dec 2026 (UTC) version 0.3.2 ran on the live network from Windows. The first attempt found no live offer left for its miner and cost nothing; the next, with another miner, settled about a minute after it opened.
 
 On 8 Dec 2026 (UTC) version 0.4.0 ran on the live network from Windows. Its first search planned a short question without saying why, most likely because FLOPScan's model list didn't load in time; it was stopped at the question and run again. The second run sent a task and the README to a miner with an 8B model, and the session settled cooperatively, with the proof and offer checks passing. The model carried on the README text, which had been cut mid-sentence, instead of doing the task. 0.4.1 deals with both problems.
 
 On 9 Dec 2026 version 0.4.1 ran live with `--document 0`: one short question to a miner serving a 1.7B model, settled cooperatively. Two things went wrong around it. The faucet answered attempt 100 with an uncertain outcome and paid 13 seconds later, and the helper went on asking because nothing told it. And with the fee level at 1.0x, the plan gave the fee and escrow for 30x, the highest level it would have accepted. 0.4.2 deals with both.
+
+0.4.3 changes how sessions are sized and how many a run opens. Those parts have been run against the stand-ins only, not yet on the live network; the commands a session runs are the same as before.
 
 ## Quick start
 
@@ -135,10 +161,10 @@ npm run wallet:check           # offline: do the file and password match?
 npm run balance                # your balance and FLOPScan link
 npm run faucet:claim           # once every 24 hours
 npm run auto -- --dry-run      # the hands-off way: check everything, spend nothing
-npm run auto                   # one session, opened by itself when fees dip
+npm run auto -- --prompt-file path/to/a-long-text.txt   # sessions one after another while the balance lasts
 ```
 
-To do it by hand instead, run `npm run scout -- --amount 6` and then the command it prints. On Windows PowerShell, use `copy` instead of `cp`, and `npm.cmd` instead of `npm`.
+Without `--prompt-file` each session asks one short question, which is far less compute. To do it by hand instead, run `npm run scout -- --amount 1` and then the command it prints. On Windows PowerShell, use `copy` instead of `cp`, and `npm.cmd` instead of `npm`.
 
 ## Commands
 
@@ -148,7 +174,7 @@ To do it by hand instead, run `npm run scout -- --amount 6` and then the command
 | `npm run balance` | Balance and FLOPScan link, without the password | `FLOP_KEYSTORE` |
 | `npm run faucet:claim` | Claims Testnet FLOP; options `--minutes N` (max 720) and `--nonce N` | Wallet settings |
 | `npm run scout` | Ranks miners by recent settled sessions of your size, offers first, checks the best live and prints a command plus a backup; options `--amount`, `--minutes`, `--model`, `--top` | Nothing |
-| `npm run auto` | Waits for a fee dip, then runs one session through a signed offer and reports the result; `--dry-run` checks everything and spends nothing | Wallet settings (the password only reaches FLOP's CLI) |
+| `npm run auto` | Waits for a low fee level, then runs sessions through signed offers, one after another at each miner's minimum, and reports each result and the totals; `--dry-run` checks everything and spends nothing | Wallet settings (the password only reaches FLOP's CLI) |
 | `npm run flop -- …` | FLOP's official CLI, with a clean environment | Nothing |
 | `npm run flop -- --wallet …` | The same, with the wallet attached; `session run` and `faucet request` only | Wallet settings |
 
@@ -157,7 +183,7 @@ A paid session, with the values the scout prints:
 ```bash
 npm run flop -- --wallet --network testnet session run --via offer \
   --miner <miner-address> --endpoint <miner-endpoint> --model <exact-model-name> \
-  --max-flop 9.6 --max-tokens 256 --max-duration 1200 \
+  --max-flop <amount> --max-tokens 256 --max-duration 1200 \
   --prompt "<the short question the scout prints>" --json
 ```
 
@@ -181,7 +207,7 @@ Everything lives in `.env`. Copy `.env.example` to start.
 - **Check the miner within about 10 minutes of running.** Miners go from healthy to overloaded quickly, and a directory can show a miner as ready while it isn't serving.
 - **Don't trust a directory's minimum escrow.** It can lag far behind what a miner accepts right now. A signed offer's minimum is the miner's current price.
 - **Copy the model name exactly** as the miner's endpoint reports it. The CLI compares it character for character, and only after the escrow is locked.
-- **Leave room for the fee.** An offer open costs about 0.012 FLOP times the fee level of the block it lands in, which can be several times the level you just read. `npm run auto` sizes the escrow for this; by hand, check the level with the scout and keep back at least three times the fee it implies.
+- **Leave room for the fee.** An offer open costs about 0.012 FLOP times the fee level of the block it lands in, which can be several times the level you just read. `npm run auto` keeps the fee back for this; by hand, check the level with the scout and keep back at least three times the fee it implies.
 - **Don't press Ctrl+C once a session starts.** The CLI reclaims a failed session's escrow itself, but only while it keeps running.
 
 ## Project structure
@@ -193,7 +219,7 @@ Everything lives in `.env`. Copy `.env.example` to start.
 | `scripts/balance.mjs` | Balance check from the public address |
 | `scripts/claim-faucet.mjs` | Faucet helper |
 | `scripts/scout.mjs` | Read-only live miner scout |
-| `scripts/auto.mjs` | Fee-level watcher that runs one session on a dip |
+| `scripts/auto.mjs` | Fee-level watcher that runs sessions at each miner's minimum |
 
 ## Security notes
 
@@ -204,7 +230,7 @@ Everything lives in `.env`. Copy `.env.example` to start.
 - A miner's endpoint is believed only after its proof checks out: an answer to a challenge made up on the spot, for this chain and the miner's account, signed by the session key named in the miner's signed offers. FLOP's SDK does the signature check. Proof requests don't follow redirects and stop reading at 16 KB.
 - The scout and the balance check never read the password. Everything they download is treated as data. The command the scout prints is built only from values that passed a shape check, because it is meant to be pasted into a shell. The scout's only request to FLOP's node is a read of the fee level; it signs nothing.
 - A session's prompt goes to the miner that serves it; the chain records how much compute the session used, not its text. By default the prompt is a short question put together at random. Nothing from this project is sent, because its text is public and would tell the miner which program the wallet runs. Part of a file given with `--prompt-file` is read by the miner too, so it should hold nothing private and nothing published under your name.
-- Every copy of the toolkit acts for itself. It has no shared keys, accounts or servers, reports nothing to anyone, and leaves the choice among suitable miners to chance, so that people running it don't all open with the same miner.
+- Every copy of the toolkit acts for itself. It has no shared keys, accounts or servers, reports nothing to anyone, and leaves the choice among suitable miners to chance, so that people running it don't all open with the same miner. What a session locks is the miner's own minimum, and the first session's figure is drawn for each run, so the sessions carry no amount of this project's own.
 
 ## Status
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.3 (9 Dec 2026)
+
+On 9 Dec FLOP Labs said that a session counts for the lower of its escrow and the compute the miner verifiably did (G_n) at the network's fixed price, for sessions already settled as well. At that price, 0.00000002 FLOP for a G_n, one turn's compute comes to far less than any miner's minimum escrow, so the auto-session no longer locks as much as the balance allows. See "What a session counts for" in the README.
+
+**Changed**
+
+- Auto-session: a session locks the miner's minimum, rounded up to a hundredth of a FLOP, instead of everything the balance could spare. Where a miner asks very little, it locks ten times what the turn's compute prices at, so the document isn't cut short. The first session of a run locks 0.60 to 0.72 FLOP when the minimum is lower, the figure drawn for each run, so that one session meets the faucet's rule of 0.5 FLOP paid to miners between grants.
+- Auto-session: a run opens sessions one after another, up to 20 (`--sessions N`, 1 to 40), each with a different miner where it can. After each it re-checks the other miners its last search confirmed, and searches again only when none of them is ready. It ends when the sessions asked for are done, when the balance can't cover another, when no miner that fits what is left has been ready for 15 minutes, or when the time is up, and prints the totals. A failure that costs FLOP still stops everything at once.
+- Auto-session: miners are compared by the compute a session would do there for each FLOP it takes from the balance: the model's G_n per token, times the tokens one turn can carry on that miner, over what the session locks. A lock below the balance's share for one of the sessions still to come counts as that share, so the lower minimum only decides once the balance is tight. Before, miners with room to spare were all treated alike, whatever model they served. Which of the miners worth about the same is taken is still left to chance, and a better record still comes first among them.
+- Auto-session: with `--prompt-file`, a session sends up to 9,000 tokens of the file by the script's cautious count, about 27,000 characters of English, instead of 1,500. That is the default now; `--document N` lowers it. Up to 400,000 characters of the file are used, so excerpts differ more between sessions. A prompt is kept to 30,000 characters as Windows counts a command line, with quotes and backslashes counted twice.
+- Auto-session: a miner's record now counts sessions from just under what this would lock with it up to four times that, whatever the balance. Before, the upper end followed the balance, so the same miner could pass early in a run and fail later.
+- Auto-session: the search no longer leaves out miners that would only be affordable below a fee level of 30x. Whether a miner's minimum and the fee fit is decided at the moment of opening, as before.
+- `--min-flop` now means "never lock less than this" and defaults to 0.05; `--max-flop` leaves out miners whose minimum is higher. Both go down to 0.05.
+- The plan shows what the first session locks, how many sessions the balance covers, and about how much compute the first session comes to. Without `--prompt-file` it says that a text would do more.
+- README: a section on what a session counts for; the auto-session's steps; how much of a prompt file fits and why; the quick start.
+
+**Not yet run live**
+
+- The sizing and the several-session run have been tested against stand-ins for the node, the public pages and the CLI. The command a session runs is unchanged.
+
 ## 0.4.2 (9 Dec 2026)
 
 **Privacy**
