@@ -290,22 +290,71 @@ export function decide({ level, previous, levels, secondsLeft, balance, lag, cfg
   return { go: true, target, amount };
 }
 
-// A miner's recent record from FLOPScan's own session list for it, which
-// covers every session whichever account signed the settlement. Only
-// sessions of `low` to `high` FLOP count: a miner can settle large sessions
-// and still let small ones lapse.
+export const LIFETIME = 1200; // seconds a session's channel lasts (--max-duration); a session not settled by then has failed
+const JUDGE_FROM = 20; // minutes: by then a session has had that whole lifetime
+const JUDGE_TO = 80;
+const FRESH_MINUTES = 15;
+
+// A miner's recent record from FLOPScan's list of its channels, which covers
+// every session whichever account signed the settlement. Only sessions of
+// `low` to `high` FLOP count: a miner can settle large sessions and still
+// let small ones lapse. A session counts as settled if it settled within 20
+// minutes of opening, the time a channel of ours would last.
+//
+// Two tests, and a miner needs to pass one:
+//   soon  of its sessions opened 4 to 60 minutes ago, at least 9 in 10 have
+//         settled. This is the rule up to 0.4.3. A miner that passes it
+//         settles fast as well as reliably.
+//   full  of its sessions opened 20 to 80 minutes ago, which have had their
+//         whole 20 minutes, at least 9 in 10 settled in time; and one session
+//         of any size settled in the last 15 minutes, since this test looks
+//         at nothing younger. When the network is busy, settling takes
+//         minutes (on the evening of 9 Dec typically 7, and 13 for one in
+//         ten), and the first test then fails a miner for sessions that are
+//         only still settling.
+// The counts and the typical settling time are those of the test passed, the
+// full one if both.
 export function recordFrom(sessions, low, high, now) {
-  const judged = (sessions ?? []).filter((s) => {
-    const age = (now - Number(s.openedAt)) / 60_000;
-    const flop = Number(s.escrow) / 1e18;
-    return age >= 4 && age <= 60 && flop >= low && flop <= high;
-  });
-  const settled = judged.filter((s) => s.status === "settled");
-  const seconds = settled.map((s) => (Number(s.updatedAt) - Number(s.openedAt)) / 1000).sort((a, b) => a - b);
-  return { judged: judged.length, settled: settled.length, median: seconds.length ? Math.round(seconds[Math.floor(seconds.length / 2)]) : null };
+  const rows = sessions ?? [];
+  const took = (s) => (Number(s.updatedAt) - Number(s.openedAt)) / 1000;
+  const inTime = (s) => s.status === "settled" && took(s) <= LIFETIME;
+  const count = (from, to) => {
+    const judged = rows.filter((s) => {
+      const age = (now - Number(s.openedAt)) / 60_000;
+      const flop = Number(s.escrow) / 1e18;
+      return age >= from && age <= to && flop >= low && flop <= high;
+    });
+    const seconds = judged.filter(inTime).map(took).sort((a, b) => a - b);
+    return { judged: judged.length, settled: seconds.length, median: seconds.length ? Math.round(seconds[Math.floor(seconds.length / 2)]) : null };
+  };
+  const enough = (c) => c.judged >= 3 && c.settled * 10 >= c.judged * 9;
+  const soon = count(4, 60);
+  const full = count(JUDGE_FROM, JUDGE_TO);
+  const fresh = rows.filter((s) => s.status === "settled" && Number(s.updatedAt) <= now && now - Number(s.updatedAt) <= FRESH_MINUTES * 60_000).length;
+  const passed = enough(full) && fresh >= 1 ? "full" : enough(soon) ? "soon" : null;
+  return { ...(passed === "soon" || (!passed && soon.judged > full.judged) ? soon : full), passed, soon, full, fresh };
 }
-// At least 3 recent sessions of this size, at least 9 in 10 settled.
-export const goodRecord = (r) => r.judged >= 3 && r.settled * 10 >= r.judged * 9;
+// Whether a record passes one of the two tests.
+export const goodRecord = (r) => Boolean(r?.passed);
+
+// A miner's latest channels on FLOPScan, newest first. A busy miner fills the
+// first hundred within minutes. When they don't reach back far enough to
+// judge, one more page is read, from about where its sessions turn 20
+// minutes old.
+export async function minerSessions(miner, now) {
+  const page = async (offset, tries) => {
+    const body = await getJson(`${FLOPSCAN}/api/compute-channels?miner=${miner}&limit=100&offset=${offset}`, { tries });
+    return (Array.isArray(body?.data) ? body.data : []).filter((c) => c?.miner === miner && Number(c.openedAt) > 0);
+  };
+  const first = await page(0, 5);
+  if (first.length < 100) return first;
+  const covers = (now - Math.min(...first.map((c) => Number(c.openedAt)))) / 60_000; // the minutes the page reaches back
+  if (covers >= 50) return first;
+  const offset = covers >= JUDGE_FROM ? 100 : Math.min(5000, Math.ceil((100 * JUDGE_FROM) / Math.max(covers, 0.2)));
+  const more = await page(offset, 2).catch(() => []);
+  const seen = new Set(first.map((c) => c.channelId));
+  return [...first, ...more.filter((c) => !seen.has(c.channelId))];
+}
 
 // The CLI prints one JSON object, possibly after notice lines.
 export function parseJson(output) {
@@ -579,21 +628,25 @@ export const step = (worth) => (worth > 0 ? Math.round(Math.log2(worth) * 2) : -
 // Among miners worth about the same, which is taken is left to chance.
 // Otherwise every copy of this script running at the same time would work out
 // the same "best" miner and open with it. Miners in `avoid`, the ones this run
-// already opened with, come after all others. `knownRates` are the model rates
+// already opened with, come after all others. Miners in `skip`, the ones an
+// earlier search found without a good record, are left out, so that each
+// search looks at others. `feed` is the offer feed an earlier search read, if
+// it is recent enough to use again. `knownRates` are the model rates
 // an earlier search read, used if FLOPScan's model list doesn't load this
 // time. `choose(n)` picks a whole number from 0 to n - 1; tests pass their own.
 export const plainSizing = ({ minEscrow, rate }) => {
   const lock = lockFor(minEscrow);
   return { lock, usual: lock, work: rate ? rate.gnPerToken * (REPLY_TOKENS + 64) : 0 };
 };
-export async function findMiners({ amount, share = 0, sizing = plainSizing, head, wantModel, prefer, keep, avoid = [], now, log, knownRates, choose = randomInt }) {
+export async function findMiners({ amount, share = 0, sizing = plainSizing, head, wantModel, prefer, keep, avoid = [], skip = [], feed: readBefore, now, log, knownRates, choose = randomInt }) {
   const body = await getJson(DIRECTORY, { tries: 3 });
   const listed = (Array.isArray(body) ? body : body.miners ?? body.data ?? []).filter(
     (m) => SS58.test(String(m?.miner)) && ENDPOINT.test(String(m.endpoint ?? "")) && m.ready !== false && m.gasPaused !== true,
   );
   const wanted = listed.filter((m) => !wantModel || String(m.model).toLowerCase() === wantModel);
   const first = new Set([...prefer, ...keep]);
-  const feed = await allOffers();
+  const skipped = new Set([...skip].filter((miner) => !prefer.includes(miner)));
+  const feed = readBefore ?? (await allOffers());
   // Without the rates no document can be sized, and a session sends only a short prompt.
   const read = await modelRates().catch(() => new Map());
   const rates = read.size ? read : knownRates?.size ? knownRates : read;
@@ -601,6 +654,7 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
   const candidates = [];
   const worthOf = (sized) => sized.work / Math.max(sized.lock, share, 0.01);
   let cheapestAsk = null; // the lowest minimum any listed miner asks, whatever we can afford
+  let asking = 0; // miners whose minimum fits, those left out this time included
   for (const m of wanted) {
     let offers = [];
     try {
@@ -618,6 +672,8 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
     // Before a miner's record is read its calibrated rate isn't known, so this is the least a session there would lock and do.
     const sized = sizing({ minEscrow: cheapest, cap: null, rate });
     if (sized.lock > amount) continue;
+    asking += 1;
+    if (skipped.has(m.miner)) continue;
     candidates.push({ m, offers: fits, cheapest, paid, rate, ...sized, worth: worthOf(sized), draw: choose(2 ** 30) });
   }
   // Asked for first, then miners this run hasn't opened with, then miners paid for a
@@ -635,9 +691,9 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
       perOperator.set(operator, (perOperator.get(operator) ?? 0) + 1);
       return asked(c) || perOperator.get(operator) <= 4;
     })
-    .slice(0, 14);
+    .slice(0, 20);
   const records = await pooled(checked, 4, async (c) => {
-    const sessions = (await getJson(`${FLOPSCAN}/api/miners/${c.m.miner}`, { tries: 5 }))?.work?.recentSessions;
+    const sessions = await minerSessions(c.m.miner, now());
     // With the record comes the miner's calibrated rate, and so how much of a document one turn can carry there.
     const cap = capFrom(sessions, now());
     const sized = sizing({ minEscrow: c.cheapest, cap, rate: c.rate });
@@ -684,13 +740,17 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
   if (cheapestAsk && wellFormed(cheapestAsk.offer)) {
     picks.spare = { ...named(cheapestAsk.m), modelHash: String(cheapestAsk.offer.modelHash).toLowerCase(), precision: Number(cheapestAsk.offer.precision), minEscrow: cheapestAsk.flop };
   }
-  log?.(`  ${listed.length} listed, ${candidates.length} asking ${amount.toFixed(2)} FLOP or less, ${ranked.length} of the ${checked.length} checked have a good record, ${picks.length} proved live`);
-  if (candidates.length === 0 && cheapestAsk) log?.(`  The lowest minimum any listed miner asks right now is ${cheapestAsk.flop.toFixed(2)} FLOP.`);
+  const leftOut = asking - candidates.length;
+  log?.(`  ${listed.length} listed, ${asking} asking ${amount.toFixed(2)} FLOP or less${leftOut ? ` (${leftOut} left out: no good record a few minutes ago)` : ""}, ${ranked.length} of the ${checked.length} checked have a good record, ${picks.length} proved live`);
+  if (asking === 0 && cheapestAsk) log?.(`  The lowest minimum any listed miner asks right now is ${cheapestAsk.flop.toFixed(2)} FLOP.`);
   if (feed.missed > 0) log?.(`  (${feed.missed} page${feed.missed > 1 ? "s" : ""} of the offer feed did not load)`);
   if (read.size === 0) {
     log?.(rates.size ? "  (FLOPScan's model list did not load; the one from the last search is used)" : "  (FLOPScan's model list did not load, so a session sends only a short prompt until a later search reads it)");
   }
   picks.rates = rates;
+  picks.feed = feed;
+  // Checked and found without a good record. One whose record could not be read is not among them.
+  picks.poor = checked.filter((c, i) => records[i] && !goodRecord(records[i].record)).map((c) => c.m.miner);
   return picks;
 }
 
@@ -769,7 +829,7 @@ const cliOffers = (pick, amount) =>
 export const sessionArgs = (pick, amount, prompt = shortPrompt()) => [
   "--wallet", "--network", "testnet", "session", "run", "--via", "offer",
   "--miner", pick.miner, "--endpoint", pick.endpoint, "--model", pick.slug,
-  "--max-flop", amount.toFixed(2), "--max-tokens", String(REPLY_TOKENS), "--max-duration", "1200",
+  "--max-flop", amount.toFixed(2), "--max-tokens", String(REPLY_TOKENS), "--max-duration", String(LIFETIME),
   "--prompt", prompt, "--json",
 ];
 const runSession = (pick, amount, prompt) => launch(sessionArgs(pick, amount, prompt), { echo: true });
@@ -780,6 +840,10 @@ const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB", { hour12: false }
 const x = (level) => `${level < 10 ? level.toFixed(1) : Math.round(level)}x`;
 const flop = (n) => `${n.toFixed(2)} FLOP`;
 const IDLE_MS = 15 * 60_000; // after a settled session, how long to go on looking for a miner that fits what is left
+const POOR_MS = 15 * 60_000; // how long a miner found without a good record is left out of searches
+const FEED_MS = 180_000; // how long FLOP's whole offer feed is used again before it is read afresh
+// A duration for the plan: seconds when short, else minutes.
+const lasting = (seconds) => (seconds < 90 ? `${Math.round(seconds)} s` : `${Math.round(seconds / 60)} min`);
 // A count of G_n to two figures, as in 590,000.
 const workNote = (gn) => Number(gn.toPrecision(2)).toLocaleString("en-US");
 
@@ -814,6 +878,9 @@ export async function watch(cfg, deps) {
     used: new Set(), // the miners they were with
     wish: firstWish(deps.choose), // what the first session locks when the balance allows: see firstWish
     waitingSince: null, // since when the fee level has been fine but no miner fit the balance
+    poor: new Map(), // miner -> until when it is left out of searches, after one found it without a good record
+    feed: null, // FLOP's offer feed as the last search read it
+    feedAt: 0,
   };
   const most = cfg.sessions ?? 1; // the most sessions in this run
 
@@ -862,12 +929,19 @@ export async function watch(cfg, deps) {
     const amount = Math.max(floorNow(), escrowFor(state.account.free, deepest, 0, cfg));
     state.planned = amount;
     if (!quiet) log(`Looking for miners whose signed offers ask ${flop(amount)} or less (the most this balance could lock at a deep dip)...`);
+    for (const [miner, until] of state.poor) if (until <= now()) state.poor.delete(miner);
     const picks = await findMiners({
       amount, share: amount / Math.max(1, most - state.done.length), sizing, head: headNow(), wantModel: cfg.model, prefer: cfg.prefer,
       keep: state.picks.map((p) => p.miner).filter((miner) => !state.used.has(miner)), avoid: [...state.used],
+      skip: [...state.poor.keys()], feed: state.feed && now() - state.feedAt <= FEED_MS ? state.feed : undefined,
       now, log: quiet ? null : log, knownRates: state.rates, choose: deps.choose,
     });
     if (picks.rates?.size) state.rates = picks.rates;
+    if (picks.feed && picks.feed !== state.feed) {
+      state.feed = picks.feed;
+      state.feedAt = now();
+    }
+    for (const miner of picks.poor ?? []) state.poor.set(miner, now() + POOR_MS);
     let confirmed = 0;
     let slowest = 0;
     for (const pick of picks) {
@@ -1024,7 +1098,7 @@ export async function watch(cfg, deps) {
     `Wallet        ${cfg.address}`,
     `Balance       ${flop(state.account.free)}`,
     `Watching      until ${clock(cfg.deadline)} (${Math.round((cfg.deadline - now()) / 60_000)} min)`,
-    `Miner         ${ready.length ? ready.map((p) => `${p.name} (asks ${flop(p.minEscrow)} or more, ${p.record.settled} of ${p.record.judged} recent sessions settled, ${p.slug})`).join("; ") : "none ready yet; it keeps looking"}`,
+    `Miner         ${ready.length ? ready.map((p) => `${p.name} (asks ${flop(p.minEscrow)} or more, ${p.record.settled} of ${p.record.judged} recent sessions settled${p.record.median ? `, typically in ${lasting(p.record.median)}` : ""}, ${p.slug})`).join("; ") : "none ready yet; it keeps looking"}`,
     `CLI delay     about ${Math.round(lag)} s from start to open${state.timed ? "" : " (a guess: FLOP's CLI could not be timed)"}`,
   ];
   // The miner the first session would go to, and what it would lock there.
@@ -1036,10 +1110,14 @@ export async function watch(cfg, deps) {
   const usual = ready.length ? Math.min(...ready.map((p) => sizeOf(p).usual)) : lockFor(asks, cfg.minFlop);
   const later = usual + OPEN_FEE * likelyLevel(levelNow, lag);
   const covered = could >= lock ? 1 + Math.max(0, Math.floor((could - lock) / later)) : 0;
+  // A session lasts about as long as the miner takes to settle, plus the search and the open before it.
+  const paces = ready.map((p) => p.record.median).filter((n) => n > 0).sort((a, b) => a - b);
+  const pace = (paces.length ? paces[Math.floor(paces.length / 2)] : 300) + 90;
+  const inTime = Math.max(0, Math.floor((cfg.deadline - now()) / 1000 / pace));
   const escrowLines = [
-    `Escrow        ${flop(lock)} for the first session${most > 1 ? `, then what each miner asks: ${flop(usual)} with the ones ready now` : ""} (paid out when the session settles)`,
+    `Escrow        ${flop(lock)} for the first session${most > 1 ? `, then what each miner asks: ${ready.length ? `${flop(usual)} with the ones ready now` : `${flop(usual)} is the lowest listed now`}` : ""} (paid out when the session settles)`,
     "              A session counts for its verified compute, not its escrow, so no more than needed is locked.",
-    ...(most > 1 ? [`Sessions      up to ${most}, one after another, each with a different miner where it can${covered > 0 && ready.length ? `; this balance covers about ${Math.min(most, covered)}` : ""}`] : []),
+    ...(most > 1 ? [`Sessions      up to ${most}, one after another, each with a different miner where it can${covered > 0 && ready.length ? `; this balance covers about ${Math.min(most, covered)}, and at about ${lasting(pace)} each the time given covers about ${inTime}` : ""}`] : []),
   ];
   plan.push(`Fee level     ${x(levelNow)} now`);
   if (targetNow <= 0) {
@@ -1184,7 +1262,7 @@ export async function watch(cfg, deps) {
           state.noMinerSaidAt = tick;
           log(`Fee level ${x(level)} is low enough, but no miner is confirmed ready right now. Still looking.`);
         }
-        if (tick - state.picksAt > 60_000) background("searching", () => refreshPicks(true));
+        if (tick - state.picksAt > 75_000) background("searching", () => refreshPicks(true));
         state.waitingSince ??= tick;
       }
     } else if (/balance/.test(verdict.why)) {

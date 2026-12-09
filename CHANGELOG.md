@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.4 (9 Dec 2026)
+
+**Fixed**
+
+- Auto-session: on a busy network almost no miner had a "good record", so no session could start. Since 0.4.0 every session still open 4 minutes after it opened counted against its miner. On the evening of 9 Dec settling took about 7 minutes, and 13 for one session in ten, and a dry run with a full balance found 249 miners asking little enough and none with a good record. A miner now passes on either of two tests. The old one stays: of its sessions opened 4 to 60 minutes ago, at least 9 in 10 have settled. The new one looks at sessions opened 20 to 80 minutes ago, which have had their whole 20 minutes: at least 9 in 10 settled within 20 minutes of opening, and one session settled in the last 15 minutes. In both, a session that settled later than 20 minutes after opening no longer counts as settled, because a channel of ours would have run out by then.
+- Auto-session: every search looked at the same top-ranked miners. Since 0.4.3 the 14 miners worth most were checked, in an order left to chance only among equals, so when none of them had a good record the next search checked much the same ones and never reached the rest. A miner found without a good record is now left out of the searches of the next 15 minutes, and a search checks up to 20 miners.
+- Auto-session: the plan said "with the ones ready now" about a minimum when no miner was ready. It now says that figure is the lowest listed.
+
+**Changed**
+
+- Auto-session: a miner's record is read from FLOPScan's list of its channels, a hundred at a time, instead of the 50 on its miner page. For a busy miner whose latest hundred don't reach back far enough, one more page is read from about where its sessions turn 20 minutes old.
+- Auto-session: while no miner is ready a search runs about every 75 seconds, and FLOP's whole offer feed is read afresh only every 3 minutes; searches in between use the last reading. Before, the feed was read in full about every minute.
+- The plan shows how long sessions with each ready miner typically take to settle, and how many sessions the time given covers at that pace.
+- README: how the record is judged, and what the network looked like on the evening of 9 Dec.
+
+**Not yet run live**
+
+- Like 0.4.3, the several-session run has been tested against stand-ins only. The record rules were also checked against FLOPScan's live data for 96 miners, where they passed 7.
+
 ## 0.4.3 (9 Dec 2026)
 
 On 9 Dec FLOP Labs said that a session counts for the lower of its escrow and the compute the miner verifiably did (G_n) at the network's fixed price, for sessions already settled as well. At that price, 0.00000002 FLOP for a G_n, one turn's compute comes to far less than any miner's minimum escrow, so the auto-session no longer locks as much as the balance allows. See "What a session counts for" in the README.
