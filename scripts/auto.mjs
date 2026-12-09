@@ -19,8 +19,8 @@
 //                  --min-flop 3      smallest escrow worth opening
 //                  --model qwen/qwen3-8b   only miners serving this model
 //                  --prefer <miner>[,<miner>]   try these miners first
-//                  --document 1500   most tokens of document to send along (0 for none, at most 3000)
-//                  --prompt-file notes.txt   send your own text instead of this project's README
+//                  --prompt-file notes.txt   have the model read part of a text file of yours
+//                  --document 1500   with --prompt-file: the most tokens of it to send (at most 3000)
 //                  --yes             skip the question at the start
 
 import { spawn } from "node:child_process";
@@ -48,13 +48,14 @@ const SETTLE_LAG = 8; // seconds a dip usually lasts before the climb starts
 
 // A session sends one prompt and gets one reply. The reply stays short:
 // FLOP's CLI gives it 60 seconds, and a slow miner can need 40 of them for
-// 256 tokens. Reading costs the miner a second or two and is metered like
-// writing, so the session has the model read part of a document and then do
-// one of these tasks with it. Where the part starts and ends, the task, the
-// number in it and a closing note are picked at random for each session, so
-// that sessions run with this toolkit seldom send the same text: FLOP's
-// session evidence records a hash of each prompt. `c(n)` picks a whole number
-// from 0 to n - 1.
+// 256 tokens. By default the prompt is a short question (see shortPrompt in
+// scout.mjs). Nothing from this project is ever sent: its text is public, so
+// it would tell the miner which program a wallet runs. With --prompt-file the
+// session has the model read part of a text file of your own and do one of
+// these tasks with it; reading costs the miner a second or two and is metered
+// like writing. Where the part starts and ends, the task, the number in it
+// and a closing note are picked at random for each session, so two sessions
+// seldom send the same text. `c(n)` picks a whole number from 0 to n - 1.
 const TASKS = [
   (c) => `Summarize the excerpt above in ${3 + c(4)} bullet points, then name its single most important point.`,
   (c) => `Write a short FAQ with ${3 + c(3)} questions and answers for someone reading the excerpt above for the first time.`,
@@ -67,14 +68,14 @@ const TASKS = [
   (c) => `Turn what the excerpt above tells its reader to do into a checklist of at most ${4 + c(5)} items.`,
   (c) => `Say which part of the excerpt above is the easiest to get wrong, and why, in ${2 + c(3)} sentences.`,
 ];
-const TASK_NOTES = ["", " Keep it brief.", " Use plain language.", " Quote the excerpt where it helps.", " Write for someone new to the project."];
+const TASK_NOTES = ["", " Keep it brief.", " Use plain language.", " Quote the excerpt where it helps.", " Write for someone new to the subject."];
 // The excerpt goes between these lines, so that the model can tell it from the task after it.
-const EXCERPT_START = "Here is an excerpt from the README of a software project.\n\n----- excerpt -----";
+const EXCERPT_START = "Here is an excerpt from a document.\n\n----- excerpt -----";
 const EXCERPT_END = "----- end of excerpt -----";
 // The most of a file that is read. What is sent is far less: at most 3,000
 // tokens, about 9,000 characters, well inside what a Windows command line allows.
 const SOURCE_CHARS = 100_000;
-const ALWAYS_TOKENS = 300; // a prompt this short is sent whatever is known about the miner
+const ALWAYS_TOKENS = 300; // the least room worth sending a document in; with less, the session asks a short question
 
 // A cautious count of the tokens a text becomes: one for every 3 plain
 // characters, two for every other character.
@@ -179,24 +180,18 @@ export function documentRoom({ cap, gnPerToken, price, escrow }, cfg) {
   return Math.max(0, Math.min(cfg.documentTokens, Math.floor(Math.min(byTime, byTariff)) - REPLY_TOKENS - 64));
 }
 
-// The prompt for one session. `source` is { text, own, name }. Your own file is
-// sent as it is, cut to the room there is. Otherwise the README is read from a
-// paragraph picked at random onwards, round to its start if there is room, and
-// cut at the end of a line, somewhere in the last tenth of the room; a task
-// picked at random comes after it. With no document, or too little room for
-// one, it asks a short question. `choose(n)` picks a whole number from 0 to
-// n - 1; tests pass their own.
+// The prompt for one session. `source` is { text, name }: the text of the file
+// given to --prompt-file, or null. The text is read from a paragraph picked at
+// random onwards, round to its start if there is room, and cut at the end of a
+// line, somewhere in the last tenth of the room; a task picked at random comes
+// after it. With no document, or too little room for one, it asks a short
+// question. `choose(n)` picks a whole number from 0 to n - 1; tests pass their own.
 export function promptFor(room, source, choose = randomInt) {
   const short = () => {
     const question = shortPrompt(choose);
     return { prompt: question, tokens: tokensIn(question), document: null };
   };
-  if (!source?.text) return short();
-  if (source.own) {
-    const prompt = cutTo(source.text, Math.max(room, ALWAYS_TOKENS));
-    return { prompt, tokens: tokensIn(prompt), document: source.name, whole: prompt.length === source.text.length };
-  }
-  if (!(room >= ALWAYS_TOKENS)) return short();
+  if (!source?.text || !(room >= ALWAYS_TOKENS)) return short();
   const lines = source.text.split("\n");
   const starts = startsOf(lines);
   const first = starts[choose(starts.length)];
@@ -527,12 +522,21 @@ const ratio = (pick) => pick.record.settled / (pick.record.judged + 1);
 
 // Finds miners to open with. `amount` is the most that could be locked, at
 // the deepest dip seen lately. A miner needs a signed offer asking that much
-// or less, a good recent record at this size, and a live proof. The cheapest
-// asks come first, because a lower minimum can be afforded at more moments.
-// The record counts sessions from just under the miner's minimum up to just
-// over `amount`: the sizes this could lock. `knownRates` are the model rates
-// an earlier search read, used if FLOPScan's model list doesn't load this time.
-export async function findMiners({ amount, head, wantModel, prefer, keep, now, log, knownRates }) {
+// or less, a good recent record at this size, and a live proof. The record
+// counts sessions from just under the miner's minimum up to just over
+// `amount`: the sizes this could lock.
+//
+// Which of the suitable miners is taken is left to chance. A miner whose
+// minimum is at most half of `amount` has room to spare at any fee level this
+// would open at, so those are all as good as each other, and the ones looked
+// at are drawn from them at random. Otherwise every copy of this script
+// running at the same time would work out the same "best" miner and open with
+// it. Only when the balance is small, and few minimums fit comfortably, do the
+// cheapest asks come first: a lower minimum can then be afforded at more moments.
+// `knownRates` are the model rates an earlier search read, used if FLOPScan's
+// model list doesn't load this time. `choose(n)` picks a whole number from 0
+// to n - 1; tests pass their own.
+export async function findMiners({ amount, head, wantModel, prefer, keep, now, log, knownRates, choose = randomInt }) {
   const body = await getJson(DIRECTORY, { tries: 3 });
   const listed = (Array.isArray(body) ? body : body.miners ?? body.data ?? []).filter(
     (m) => SS58.test(String(m?.miner)) && ENDPOINT.test(String(m.endpoint ?? "")) && m.ready !== false && m.gasPaused !== true,
@@ -558,12 +562,16 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
     const fits = offers.filter((row) => flopOf(row) <= amount);
     if (fits.length === 0 || (!first.has(m.miner) && !((Number(m.capacity_free_slots) || 0) > 0))) continue;
     const paid = Math.max(0, ...feed.byMiner.get(m.miner).map((row) => Number(row?.onChainFacts?.recentPaidSettlementAt) || 0));
-    candidates.push({ m, offers: fits, cheapest: flopOf(fits[0]), paid });
+    const cheapest = flopOf(fits[0]);
+    candidates.push({ m, offers: fits, cheapest, paid, roomy: cheapest <= amount / 2 ? 1 : 0, draw: choose(2 ** 30) });
   }
-  // Asked for first, then miners paid for a session in the last 30 minutes, then the lowest minimum.
+  // Asked for first, then miners paid for a session in the last 30 minutes, then
+  // the ones with room to spare in an order left to chance, then the lowest minimum.
   const asked = (c) => (first.has(c.m.miner) ? 1 : 0);
   const lately = (c) => (now() - c.paid <= 30 * 60_000 ? 1 : 0);
-  candidates.sort((a, b) => asked(b) - asked(a) || lately(b) - lately(a) || half(a.cheapest) - half(b.cheapest) || b.paid - a.paid);
+  candidates.sort(
+    (a, b) => asked(b) - asked(a) || lately(b) - lately(a) || b.roomy - a.roomy || (a.roomy ? a.draw - b.draw : half(a.cheapest) - half(b.cheapest) || b.paid - a.paid),
+  );
   // At most 4 from one operator, so one fleet's bad hour can't use up every check.
   const perOperator = new Map();
   const checked = candidates
@@ -581,7 +589,11 @@ export async function findMiners({ amount, head, wantModel, prefer, keep, now, l
   const ranked = checked
     .map((c, i) => ({ ...c, record: records[i]?.record, cap: records[i]?.cap ?? 0 }))
     .filter((c) => c.record && goodRecord(c.record))
-    .sort((a, b) => asked(b) - asked(a) || half(a.cheapest) - half(b.cheapest) || ratio(b) - ratio(a));
+    // Among miners with room to spare, the better record first (in steps of a tenth), then chance.
+    .sort(
+      (a, b) =>
+        asked(b) - asked(a) || b.roomy - a.roomy || (a.roomy ? Math.floor(ratio(b) * 10) - Math.floor(ratio(a) * 10) || a.draw - b.draw : half(a.cheapest) - half(b.cheapest) || ratio(b) - ratio(a)),
+    );
 
   const wellFormed = (offer) => HASH.test(String(offer.modelHash)) && [0, 1, 2, 3, 4, 5].includes(Number(offer.precision));
   const named = (m) => ({ miner: m.miner, endpoint: String(m.endpoint).replace(/\/+$/, ""), name: plainName(m.name) });
@@ -764,7 +776,7 @@ export async function watch(cfg, deps) {
     const amount = Math.max(cfg.minFlop, escrowFor(state.account.free, deepest, 0, cfg));
     state.planned = amount;
     if (!quiet) log(`Looking for miners whose signed offers ask ${flop(amount)} or less (the most this balance could lock at a deep dip)...`);
-    const picks = await findMiners({ amount, head: headNow(), wantModel: cfg.model, prefer: cfg.prefer, keep: state.picks.map((p) => p.miner), now, log: quiet ? null : log, knownRates: state.rates });
+    const picks = await findMiners({ amount, head: headNow(), wantModel: cfg.model, prefer: cfg.prefer, keep: state.picks.map((p) => p.miner), now, log: quiet ? null : log, knownRates: state.rates, choose: deps.choose });
     if (picks.rates?.size) state.rates = picks.rates;
     let confirmed = 0;
     let slowest = 0;
@@ -847,7 +859,7 @@ export async function watch(cfg, deps) {
     }
   };
 
-  // The prompt for a session with this miner, and why it is only a short question when the README could have gone.
+  // The prompt for a session with this miner, and why it is only a short question when a document could have gone.
   const promptOf = (pick, amount) => {
     const asking = promptFor(documentRoom({ cap: pick.cap, gnPerToken: pick.gnPerToken, price: pick.price, escrow: amount }, cfg), cfg.source, deps.choose);
     if (!asking.document && cfg.source?.text && cfg.documentTokens > 0) {
@@ -859,8 +871,7 @@ export async function watch(cfg, deps) {
   };
   const promptNote = (p) => {
     if (!p.document) return `a short question${p.why ? ` (${p.why})` : ""}`;
-    const what = p.document === "README.md" ? "a task about part of this project's README.md" : `${p.document}${p.whole ? "" : ", cut to fit"}`;
-    return `${what}, about ${p.tokens} tokens to read`;
+    return `a task about ${p.whole ? "" : "part of "}${p.document}, about ${p.tokens} tokens to read`;
   };
 
   // What FLOPScan shows for the channel an attempt opened. It is found by its
@@ -909,6 +920,11 @@ export async function watch(cfg, deps) {
   const afford = levelFor(state.account.free, least, lag, cfg);
   const targetNow = Math.min(dip, afford);
   const planned = Math.max(least, escrowFor(state.account.free, Math.max(0, targetNow), lag, cfg));
+  // Where the fee level is right now. When that is already low enough, the plan
+  // gives the fee and escrow at this level, not at the highest level it would accept.
+  const levelNow = await readLevel(node).catch(() => first);
+  const lowNow = targetNow > 0 && levelNow <= targetNow;
+  const plannedNow = lowNow ? Math.max(least, escrowFor(state.account.free, levelNow, lag, cfg)) : planned;
   // How often the last hours were that low. The history has one reading every 30 seconds, so short dips are missed.
   const times = state.levels.filter((level, i) => level <= targetNow && (i === 0 || state.levels[i - 1] > targetNow)).length;
   const plan = [
@@ -919,32 +935,48 @@ export async function watch(cfg, deps) {
     `Miner         ${ready.length ? ready.map((p) => `${p.name} (asks ${flop(p.minEscrow)} or more, ${p.record.settled} of ${p.record.judged} recent sessions settled, ${p.slug})`).join("; ") : "none ready yet; it keeps looking"}`,
     `CLI delay     about ${Math.round(lag)} s from start to open${state.timed ? "" : " (a guess: FLOP's CLI could not be timed)"}`,
   ];
-  const firstPrompt = ready[0] ? promptOf(ready[0], planned) : null;
+  const firstPrompt = ready[0] ? promptOf(ready[0], plannedNow) : null;
+  plan.push(`Fee level     ${x(levelNow)} now`);
   if (targetNow <= 0) {
     plan.push(`Goes when     never with this balance: ${flop(least)} is the least ${whose}, and the fee has to fit on top of that`);
   } else {
-    plan.push(
-      `Goes when     the fee level is ${x(targetNow)} or lower and not climbing`,
+    const reason =
       afford < dip
-        ? `              (the highest level at which ${flop(least)}, the least ${whose}, fits beside the worst-case fee)`
-        : `              (the lowest ${Math.round(cfg.share * 100)}% of recent readings; less picky as the time runs out, but never above ${x(Math.min(cfg.maxLevel, afford))})`,
-      times > 0
-        ? `              the level was that low at least ${times} time${times === 1 ? "" : "s"} in the last ${cfg.lookbackHours} hours`
-        : `              the level has NOT been that low in the last ${cfg.lookbackHours} hours, so this may not find a moment`,
-      `Fee           an open started at ${x(targetNow)} should land near ${x(likelyLevel(targetNow, lag))}: about ${flop(OPEN_FEE * likelyLevel(targetNow, lag))}`,
-      `              ${flop(OPEN_FEE * worstLevel(targetNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
-      `Escrow        ${flop(planned)} at ${x(targetNow)}, more if the dip is deeper (paid to the miner when the session settles)`,
-    );
+        ? `(the highest level at which ${flop(least)}, the least ${whose}, fits beside the worst-case fee)`
+        : dip <= cfg.good
+          ? `(${x(cfg.good)} or lower always counts as low enough)`
+          : `(the lowest ${Math.round(cfg.share * 100)}% of recent readings; less picky as the time runs out, but never above ${x(Math.min(cfg.maxLevel, afford))})`;
+    if (lowNow) {
+      plan.push(
+        `Goes when     the fee level is ${x(targetNow)} or lower and not climbing: it is now${ready.length ? "" : ", so it goes once a miner is ready"}`,
+        `              ${reason}`,
+        `Fee           about ${flop(OPEN_FEE * likelyLevel(levelNow, lag))} if it opens at this level`,
+        `              ${flop(OPEN_FEE * worstLevel(levelNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
+        `Escrow        ${flop(plannedNow)} at this level, less if the level rises first (paid to the miner when the session settles)`,
+      );
+    } else {
+      plan.push(
+        `Goes when     the fee level is ${x(targetNow)} or lower and not climbing`,
+        `              ${reason}`,
+        times > 0
+          ? `              the level was that low at least ${times} time${times === 1 ? "" : "s"} in the last ${cfg.lookbackHours} hours`
+          : `              the level has NOT been that low in the last ${cfg.lookbackHours} hours, so this may not find a moment`,
+        `Fee           an open started at ${x(targetNow)} should land near ${x(likelyLevel(targetNow, lag))}: about ${flop(OPEN_FEE * likelyLevel(targetNow, lag))}`,
+        `              ${flop(OPEN_FEE * worstLevel(targetNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
+        `Escrow        ${flop(planned)} at ${x(targetNow)}, more if the dip is deeper (paid to the miner when the session settles)`,
+      );
+    }
     if (firstPrompt) plan.push(`Prompt        ${promptNote(firstPrompt)}, and a reply of up to ${REPLY_TOKENS} tokens`);
   }
   if (cfg.capped) plan.push(`Note          --max-level is treated as ${CLI_CEILING}: FLOP's CLI refuses to open above that.`);
+  if (cfg.documentUnused) plan.push("Note          --document only applies with --prompt-file. This session asks a short question.");
   plan.push("Limits        ONE session. Signed offers only. It stops after any failed attempt that costs FLOP.", "");
   for (const line of plan) log(line, { plain: true });
 
   if (cfg.dryRun) {
-    if (ready[0] && targetNow > 0) log(`Dry run: at the right moment it would run\n  npm run flop -- ${sessionArgs(ready[0], planned, `<the prompt: ${promptNote(firstPrompt)}>`).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`, { plain: true });
+    if (ready[0] && targetNow > 0) log(`Dry run: at the right moment it would run\n  npm run flop -- ${sessionArgs(ready[0], plannedNow, `<the prompt: ${promptNote(firstPrompt)}>`).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`, { plain: true });
     log("Dry run finished. Nothing was spent.");
-    return { status: "dry-run", ready: ready.length, lag, timed: state.timed, target: targetNow, planned, times };
+    return { status: "dry-run", ready: ready.length, lag, timed: state.timed, target: targetNow, planned, times, level: levelNow, plannedNow };
   }
   if (!(await deps.confirm())) {
     log("Not started. Nothing was spent.");
@@ -1193,16 +1225,20 @@ async function main() {
   const model = textOption("--model")?.toLowerCase();
   if (model !== undefined && !/^[\w.\-/:]{1,80}$/.test(model)) stop("--model must be a model name such as qwen/qwen3-8b.");
 
-  // The text a session has the model read: your own file, or this project's README.
-  // It goes to the miner that serves the session, so it should hold nothing private.
+  // The text a session has the model read: a file of your own, or none. It goes
+  // to the miner that serves the session, so it should hold nothing private.
+  // This project's own files are never sent: they are public, and would tell
+  // the miner which program the wallet runs.
   const promptFile = textOption("--prompt-file");
   let source = null;
-  try {
-    source = { text: plainText(readFileSync(promptFile ?? projectFile("README.md"), "utf8")), own: promptFile !== undefined, name: promptFile !== undefined ? "your prompt file" : "README.md" };
-  } catch (error) {
-    if (promptFile !== undefined) stop(`Could not read the file given to --prompt-file (${error.message}).`);
+  if (promptFile !== undefined) {
+    try {
+      source = { text: plainText(readFileSync(promptFile, "utf8")), name: "your prompt file" };
+    } catch (error) {
+      stop(`Could not read the file given to --prompt-file (${error.message}).`);
+    }
+    if (!source.text) stop("The file given to --prompt-file is empty.");
   }
-  if (source?.own && !source.text) stop("The file given to --prompt-file is empty.");
   const maxLevel = numberOption("--max-level", CLI_CEILING, 1, 5000);
 
   const cfg = {
@@ -1218,7 +1254,8 @@ async function main() {
     maxFlop: numberOption("--max-flop", 1000, 0.65, 1000),
     lookbackHours: 3,
     source,
-    documentTokens: numberOption("--document", 1500, 0, 3000), // the most tokens of document a session sends
+    documentTokens: numberOption("--document", 1500, 0, 3000), // the most tokens of the prompt file a session sends
+    documentUnused: process.argv.includes("--document") && source === null,
     settleSeconds: 60, // a session's work has to be settleable within this long: see documentRoom
     maxAttempts: 4,
     beatMs: 300_000,

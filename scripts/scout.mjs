@@ -45,9 +45,9 @@ export function sessionKey(value) {
 export const REPLY_TOKENS = 256;
 
 // A short question for a session that carries no document. It is put together
-// at random, so that sessions run with this toolkit don't all send the same
-// text: FLOP's session evidence records a hash of each prompt. Every piece is
-// safe inside double quotes, because the scout prints it in a command.
+// at random from everyday subjects, so that sessions run with this toolkit
+// don't all send the same text. Every piece is safe inside double quotes,
+// because the scout prints it in a command.
 const SHORT_TOPICS = [
   "how a public-key signature is checked",
   "what a hash function is used for",
@@ -59,6 +59,36 @@ const SHORT_TOPICS = [
   "how a nonce stops a message from being replayed",
   "why a database uses an index",
   "what a race condition is",
+  "why the sky looks blue during the day",
+  "how a vaccine prepares the immune system",
+  "what compound interest is",
+  "how a refrigerator keeps food cold",
+  "why the moon shows phases",
+  "the difference between weather and climate",
+  "how plants make food from sunlight",
+  "what inflation means for prices",
+  "how the moon causes tides",
+  "why leap years exist",
+  "how a compass finds north",
+  "what the boiling point of water depends on",
+  "the difference between a virus and a bacterium",
+  "how an airplane wing produces lift",
+  "why metals conduct electricity",
+  "how a battery stores energy",
+  "what a household budget is for",
+  "how a search engine decides which pages to show first",
+  "what an operating system does",
+  "the difference between memory and disk storage",
+  "how a phone works out its position from satellites",
+  "why time zones exist",
+  "how paper is recycled",
+  "what a supply chain is",
+  "the difference between speed and velocity",
+  "how the strength of an earthquake is measured",
+  "why backups matter for important files",
+  "what a second sign-in step adds to a password",
+  "how an email gets from sender to receiver",
+  "what a spreadsheet formula does",
 ];
 const SHORT_STYLES = [
   () => "Explain in one short paragraph",

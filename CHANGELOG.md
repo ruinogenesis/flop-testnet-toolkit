@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.2 (9 Dec 2026)
+
+**Privacy**
+
+- Auto-session: a session no longer sends any of this project's text. Since 0.4.0 the default prompt was part of this README. That text is public, so the miner serving a session could look it up and tell which program the wallet runs. The default is now one short question, and a document is only sent when you give a text file of your own with `--prompt-file`.
+- Auto-session: which of the suitable miners it opens with is now left to chance. Before, it took the lowest minimum first, so every copy of this script running at the same moment worked out the same miner and would have opened with it. Miners whose minimum is at most half of what could be locked are now looked at in a random order, the better record first among them. When minimums are tight for the balance, the cheapest still come first.
+
+**Fixed**
+
+- Faucet helper: it went on asking after the payment had arrived. On 9 Dec the faucet answered attempt 100 with an uncertain outcome and paid 13 seconds later; the helper re-checked, was told the faucet was busy, and kept going until it was stopped by hand. The faucet now pays from a queue, so a payment can land after an unclear answer. Before every attempt the helper reads the balance from FLOP's public node, and it stops as soon as the balance has grown by a grant.
+- Auto-session: with the fee level calm, the plan gave the fee and the escrow for 30x, the highest level it would accept, as if it were waiting for that level ("an open started at 30x should land near 32x: about 0.39 FLOP") while the level was 1.0x. The plan now shows the level as it is and, when that is low enough already, the fee and escrow at that level. It no longer says that a level was "that low at least 1 time" when it had been low all along, nor calls 30x "the lowest 3% of recent readings".
+
+**Changed**
+
+- `--prompt-file`: the file now gets the treatment the README had. A session sends an excerpt of it, from a paragraph picked at random, between two marker lines, followed by a task picked at random. Before, the file was sent as it was, the same text every session.
+- `--document N` applies only with `--prompt-file`. Given without one, the plan says so.
+- The short question is put together from 1,280 versions instead of 320, on everyday subjects as well as technical ones.
+- README: `npm ci --ignore-scripts` in the quick start, which installs exactly the versions in `package-lock.json`; what a session asks; the live run of 9 Dec.
+
 ## 0.4.1 (8 Dec 2026)
 
 **Fixed**
