@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.6 (10 Dec 2026)
+
+Runs of 0.4.5 were reported to end on an API error where a failure with a miner would not have ended them. Three places in the auto-session could do that, and each is changed.
+
+**Fixed**
+
+- Auto-session: a failed session ended the run even when nothing was left locked. When a miner's endpoint answers a turn with an error, FLOP's CLI waits for the channel's 20 minutes to pass, has the escrow refunded and then reports the failure. The script stopped there, as after any failure with a cost. It now leaves that miner out and goes on when all of this holds: the CLI reported the failure, and no doubt about the outcome; the balance, read again from FLOP's node, shows the escrow back, with no more than 0.25 FLOP and less than half the escrow gone in fees; and the CLI confirmed its refund or FLOPScan shows the channel closed. After 3 such failures in a run it stops. An open the chain rejects for a reason other than a full miner counts among them: no channel exists and only the fee is lost.
+- Auto-session: an error from a miner's endpoint before any channel was opened ended the run, although nothing had been sent. FLOP's SDK reports an open whose outcome it isn't sure of as "outcome unknown", with the channel it expected. So a failure the CLI reports with no channel and no such doubt was never sent. When the wallet's nonce and balance, read again after the attempt, agree, it is now a free attempt like the CLI's own "nothing was submitted": the miner rests for 10 minutes, another is tried, and 4 such attempts in a row end the run.
+- Auto-session: the start gave up at the first read that failed. FLOPScan, the miner directory, the offer feed and FLOP's node all fail for a moment now and then when the network is busy. A read that fails at the start is now tried again 5 times, after 5, 10, 20, 30 and 45 seconds. Nothing has been spent at that point. Searches later in a run were already tried again.
+- Auto-session: after an attempt that took minutes, the next status line gave the time left and the miners ready from before it, and a long failed session could be reported as "This PC or its connection paused".
+
+**Changed**
+
+- After a failed session the other confirmed miners get a fresh look straight away, as after a settled one.
+- It still stops at once when the escrow has not come back, when the CLI ends without a result or says the outcome is unknown, when the failure is about the wallet's own funds, when its fees came to more than 0.25 FLOP, and when the balance can't be read after the attempt.
+- The plan's `Limits` line and the README describe the failures a run goes on after.
+
+**Not yet run live**
+
+- The output of the reported runs was not available. The CLI's messages for these failures are taken from the source of FLOP's SDK 0.16.0, and the new paths were tested against stand-ins for the CLI, the node and FLOPScan.
+
 ## 0.4.5 (9 Dec 2026)
 
 **Fixed**

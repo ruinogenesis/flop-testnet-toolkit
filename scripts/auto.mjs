@@ -967,6 +967,9 @@ const IDLE_MS = 15 * 60_000; // after a settled session, how long to go on looki
 const POOR_MS = 15 * 60_000; // how long a miner found without a good record is left out of searches
 const FULL_MS = 5 * 60_000; // how long a miner whose capacity was found fully booked is left out
 const MAX_REFUSALS = 3; // opens the chain may refuse for a miner's capacity in one run before it stops
+const MAX_FAILURES = 3; // sessions that may fail in one run, with the escrow back in the wallet, before it stops
+export const FAIL_COST = 0.25; // FLOP: the most such a failure may have cost in fees for the run to go on
+const START_WAITS = [5, 10, 20, 30, 45]; // seconds between tries of a start-up read that failed
 const FEED_MS = 180_000; // how long FLOP's whole offer feed is used again before it is read afresh
 // A duration for the plan: seconds when short, else minutes.
 const lasting = (seconds) => (seconds < 90 ? `${Math.round(seconds)} s` : `${Math.round(seconds / 60)} min`);
@@ -1006,6 +1009,7 @@ export async function watch(cfg, deps) {
     waitingSince: null, // since when the fee level has been fine but no miner fit the balance
     poor: new Map(), // miner -> until when it is left out of searches, after one found it without a good record or full
     refusals: 0, // opens the chain refused in this run because the miner's capacity was full
+    failures: 0, // sessions that failed in this run with nothing left locked
     feed: null, // FLOP's offer feed as the last search read it
     feedAt: 0,
   };
@@ -1200,15 +1204,35 @@ export async function watch(cfg, deps) {
   };
 
   // ---- start-up ----
-  await refreshHead();
-  await refreshAccount();
-  const first = await readLevel(node);
+  // FLOP's node and the miner lists fail for a moment now and then, more so when the
+  // network is busy. Nothing has been spent yet, so a read that fails is tried again.
+  const patiently = async (what, work) => {
+    for (let i = 0; ; i += 1) {
+      try {
+        return await work();
+      } catch (error) {
+        if (error?.fatal) throw error;
+        const why = clean(error?.message, 160) || "no answer";
+        if (i >= START_WAITS.length) throw new Error(`${what} failed ${i + 1} times in a row (${why}). Nothing was spent. Try again in a few minutes.`);
+        log(`${what} failed (${why}). Trying again in ${START_WAITS[i]} s. Nothing was spent.`);
+        await sleep(START_WAITS[i] * 1000);
+      }
+    }
+  };
+  const first = await patiently("Reading FLOP's node", async () => {
+    await refreshHead();
+    await refreshAccount();
+    return readLevel(node);
+  });
   log(`Fee level now: ${x(first)}. Reading the last ${cfg.lookbackHours} hours of fee levels (about ${Math.round(((cfg.lookbackHours * 3600) / 30 / 18) * 1.2)} s)...`);
-  state.levels = await pastLevels(node, state.head, { hours: cfg.lookbackHours, every: 30, sleep });
-  if (state.levels.length < 30) throw new Error("FLOP's node did not return enough fee history. Try again in a few minutes.");
+  state.levels = await patiently("Reading the fee history", async () => {
+    const levels = await pastLevels(node, state.head, { hours: cfg.lookbackHours, every: 30, sleep });
+    if (levels.length < 30) throw new Error("FLOP's node did not return enough fee history");
+    return levels;
+  });
   const sorted = [...state.levels].sort((a, b) => a - b);
   log(`  typical ${x(sorted[Math.floor(sorted.length / 2)])}, lowest ${x(sorted[0])}, highest ${x(sorted.at(-1))}`);
-  await refreshPicks(false);
+  await patiently("The search for miners", () => refreshPicks(false));
 
   const lag = lagNow();
   const ready = state.picks;
@@ -1293,7 +1317,7 @@ export async function watch(cfg, deps) {
   if (cfg.capped) plan.push(`Note          --max-level is treated as ${CLI_CEILING}: FLOP's CLI refuses to open above that.`);
   if (cfg.documentUnused) plan.push("Note          --document only applies with --prompt-file. This session asks a short question.");
   else if (!cfg.source?.text) plan.push("Note          No --prompt-file, so each session asks one short question. A session does far more verified compute when the model reads a long text of yours.");
-  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. It stops after any failed attempt that costs FLOP, except an open the chain refuses for a full miner (only its fee is lost; up to ${MAX_REFUSALS} a run).`, "");
+  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. It stops after a failed attempt that leaves FLOP locked or its outcome unclear. One that costs only fees leaves that miner out and the run goes on: up to ${MAX_REFUSALS} opens the chain refuses for a full miner, and up to ${MAX_FAILURES} failed sessions whose escrow came back.`, "");
   for (const line of plan) log(line, { plain: true });
 
   if (cfg.dryRun) {
@@ -1378,27 +1402,18 @@ export async function watch(cfg, deps) {
           const why = enough();
           if (why) return finished(why);
           log(`Session ${state.done.length} of up to ${most} is done. Nothing is locked until it says a session is starting.`);
-          // The other miners confirmed in the last search get a fresh look at their offers and proof.
-          // Only when none of them is ready does the whole search run again: it reads FLOP's entire offer feed.
-          while (state.searching || state.busy) await sleep(500);
-          state.searching = true;
-          try {
-            state.picks = state.picks.filter((p) => !state.used.has(p.miner));
-            if (state.picks.length) await refreshFresh().catch(() => {});
-            if (readyPicks().length === 0) await refreshPicks(false);
-          } catch (error) {
-            if (error?.fatal) throw error;
-            log(`The search for the next miner failed (${clean(error?.message, 160)}). It will be tried again.`);
-          } finally {
-            state.searching = false;
-          }
+          await lookAgain();
           state.previous = null;
           state.lastTick = now(); // the session and the search took time on purpose
           continue;
         }
         if (outcome.done) return closing(outcome);
         await refreshAccount().catch(() => {});
+        // A session that failed took up to 25 minutes, and what was known about the other miners is as old.
+        if (now() - tick > 90_000) await lookAgain();
         state.previous = null;
+        state.lastTick = now(); // the attempt took time on purpose; that is not a pause
+        continue;
       } else if (fits.length) {
         state.previous = null; // the level moved while the feed was read
         background("busy", refreshFresh);
@@ -1436,6 +1451,22 @@ export async function watch(cfg, deps) {
   return { status: "no-dip" };
 
   // ---- between sessions, and at the end ----
+  // After a session, the other miners confirmed in the last search get a fresh look at their offers
+  // and proof. Only when none of them is ready does the whole search run again: it reads FLOP's entire offer feed.
+  async function lookAgain() {
+    while (state.searching || state.busy) await sleep(500);
+    state.searching = true;
+    try {
+      state.picks = state.picks.filter((p) => !state.used.has(p.miner) && state.cooling.get(p.miner) !== Infinity);
+      if (state.picks.length) await refreshFresh().catch(() => {});
+      if (readyPicks().length === 0) await refreshPicks(false);
+    } catch (error) {
+      if (error?.fatal) throw error;
+      log(`The search for the next miner failed (${clean(error?.message, 160)}). It will be tried again.`);
+    } finally {
+      state.searching = false;
+    }
+  }
   // Why the run ends after the session just settled, or null if another can follow.
   function enough() {
     if (state.done.length >= most) return most > 1 ? `that was the last of the ${most} sessions asked for` : "one session was asked for";
@@ -1462,6 +1493,7 @@ export async function watch(cfg, deps) {
     // Attempts that sent nothing cost nothing, so the sessions before them stand as the run's result.
     if (outcome.reason === "attempts") return finished(`${cfg.maxAttempts} attempts in a row sent nothing`);
     if (outcome.reason === "refused") return finished(`the chain refused ${MAX_REFUSALS} opens because the miner's capacity was full`);
+    if (outcome.reason === "failures") return finished(`${MAX_FAILURES} sessions failed, each with its escrow back in the wallet`);
     log(`Before this, ${state.done.length} session${state.done.length === 1 ? "" : "s"} of this run settled.`);
     return { ...outcome, count: state.done.length, all: state.done };
   }
@@ -1504,10 +1536,12 @@ export async function watch(cfg, deps) {
 
     const result = parseJson(run.stdout) ?? parseJson(run.stderr);
     let after = before;
+    let read = false; // whether the balance was read again after the attempt
     for (let i = 0; i < 5; i += 1) {
       try {
         await sleep(i === 0 ? 3000 : 6000);
         after = await readAccount(node, cfg.address);
+        read = true;
         if (after.nonce !== before.nonce || i >= 2) break;
       } catch {}
     }
@@ -1531,8 +1565,15 @@ export async function watch(cfg, deps) {
     }
     // Free to retry only when the CLI itself says it sent nothing, and the chain agrees.
     // That includes the CLI refusing to open because the fee level passed its own ceiling.
+    // It also includes a failure the CLI reports before any channel exists, such as a miner's
+    // endpoint that answers with an error: FLOP's SDK reports an open it isn't sure about as
+    // "outcome unknown" with the channel it expected, so a failure with no channel and no such
+    // doubt was never sent. The wallet's nonce, read again after the attempt, has to agree.
     const overCeiling = /refused: chain fee multiplier/i.test(message);
-    if (result?.ok === false && !result.channel && (overCeiling || /no channel was submitted|nothing was submitted/i.test(message)) && Math.abs(spent) < 1e-6 && after.nonce === before.nonce) {
+    const unclear = /unknown|reconcile|unconfirmed|recovery failed|in flight/i.test(message);
+    const ownFunds = /FundsUnavailable|Insufficient|Inability to pay|balance too low/i.test(message); // the wallet's fault, not a miner's
+    const saidSo = overCeiling || /no channel was submitted|nothing was submitted/i.test(message);
+    if (result?.ok === false && !result.channel && (saidSo || (read && !unclear && !ownFunds)) && Math.abs(spent) < 1e-6 && after.nonce === before.nonce) {
       log(`That attempt sent nothing and cost nothing (${message}).`);
       if (!overCeiling) state.cooling.set(pick.miner, now() + 600_000);
       if (state.attempts >= cfg.maxAttempts) {
@@ -1550,6 +1591,7 @@ export async function watch(cfg, deps) {
     const refused = /MinerCapacityFullyReserved|TooManyCapacityReservations|capacity reservations leave no room/i.test(message);
     if (refused && result?.ok === false && !result.channel && !seen && spent >= 0 && spent < Math.min(0.1, amount / 2)) {
       state.refusals += 1;
+      state.attempts -= 1; // counted on its own, not among the attempts that sent nothing
       state.cooling.set(pick.miner, Infinity);
       state.poor.set(pick.miner, Infinity);
       log(`The chain refused the open: ${pick.name}'s capacity was fully booked by the time it landed. No channel was opened and nothing is locked. The open fee was ${flop(spent)}. Balance now ${flop(after.free)}.`);
@@ -1561,6 +1603,31 @@ export async function watch(cfg, deps) {
       return { done: false };
     }
     const channelText = seen ? `channel ${seen.channelId}` : result?.channel ? `channel ${clean(result.channel, 70)}` : "a channel on-chain";
+    // A session that failed with nothing left locked: the chain rejected the open, or the channel
+    // opened, the miner failed, and FLOP's CLI got the escrow refunded before it ended (it waits for
+    // the channel's 20 minutes to pass). Then what it cost is fees, the fault lies with that miner
+    // or its endpoint, and the run goes on without it, up to MAX_FAILURES times. It stops as before
+    // when the escrow is not back, when the outcome is in any doubt, when the fees were high, or
+    // when the wallet's own funds were the reason.
+    const recovered = result?.diagnostics?.recovery?.outcome === "confirmed";
+    // FLOPScan can be a few blocks behind, so the CLI's own confirmed refund counts as much as its "open".
+    const live = Boolean(seen) && /^(open|settl|pending)/i.test(seen.status); // still open, or paid out
+    const closed = result?.channel || seen ? recovered || (Boolean(seen) && !live) : true; // a channel that existed has to be shown closed
+    if (result?.ok === false && read && after.nonce !== before.nonce && !unclear && !ownFunds && closed && spent > -1e-6 && spent < Math.min(FAIL_COST, amount / 2)) {
+      state.failures += 1;
+      state.attempts -= 1; // counted on its own, not among the attempts that sent nothing
+      state.cooling.set(pick.miner, Infinity);
+      state.poor.set(pick.miner, Infinity);
+      log(`The session with ${pick.name} failed (${code || "no code"}: ${message || "no message"}).`);
+      if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}.`);
+      log(`Nothing is locked: ${result.channel || seen ? `the escrow of ${flop(amount)} is back in the wallet` : "no channel was opened"}. It cost ${flop(Math.max(0, spent))} in fees. Balance now ${flop(after.free)}.`);
+      if (state.failures >= MAX_FAILURES) {
+        log(`Stopping: ${state.failures} sessions have failed this way in this run.`);
+        return { done: true, status: "stopped", reason: "failures", spent, locked: false, channel: seen?.channelId ?? result.channel ?? null, seen: seen?.status ?? null };
+      }
+      log(`${pick.name} is left out for the rest of this run. Looking at the next miner.`);
+      return { done: false };
+    }
     if (seen?.status === "settled" && Math.abs(seen.escrow - amount) < 0.011 && spent > amount * 0.9) {
       const fee = spent - amount;
       log(`SETTLED on-chain, though the CLI ended without saying so (${code || "no code"}: ${message || `exit ${run.code}`}).`);
