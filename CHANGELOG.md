@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.7 (10 Dec 2026)
+
+From the first live run of 0.4.6, and from FLOPScan and FLOP's SDK read after it.
+
+**Fixed**
+
+- Auto-session: the text was sized as if every miner had to settle 60 seconds after the open. A channel can settle at most the miner's calibrated rate times the blocks since it opened, and FLOP's SDK waits for that many blocks before it asks the miner to settle (`waitForSettlement`; its `estimateSession` calls the figure `minBlocks`). Up to 0.4.6 the script kept every turn to what may settle after 60 blocks, so a miner with a low rate got a short text: in the live run the miners most often ready got about a fifth of what the faster ones did. Their sessions then took 240 to 600 blocks to settle anyway. The text is now sized so that its work may settle as many blocks after the open as the miner's slower settlings of the last 80 minutes leave of 960 blocks (four fifths of a channel's 1200), never fewer than 60 and never more than 300. With fewer than three settlings to go by, or no block numbers from FLOPScan, it stays at 60. Of 327 channels that settled on the evening of 10 Dec, 33 carried work that needed more than 100 blocks, up to 248, and they settled about as long after their open as the rest.
+- Auto-session: searches after a long session found no offers ("0 asking"). The script counted the head on at one block a second between readings, which were ten minutes apart and further across a session. On 10 Dec a block took about 1.4 seconds, so after 19 minutes the head it used was about 350 blocks ahead. Offers are signed to expire about 540 blocks on and the script leaves out any with fewer than 120 left, so it left out all of them. The head is now read before every search and after every session, at most two minutes apart while waiting, and counted on in between by the block time measured from two readings.
+- Auto-session: a miner's record counted a session as settled in time if it settled within 1200 seconds. A channel lasts 1200 blocks. Where FLOPScan gives the block numbers, the record now counts in blocks, so a session that settled in block 1000 counts though it took 1400 seconds, and one that settled after 1300 blocks on somebody's longer channel does not.
+- Auto-session: about one page in ten of FLOP's offer feed didn't load on a busy network, and stayed missing for that search. Pages that fail are asked for once more, two at a time.
+
+**Changed**
+
+- If a session sized for more than 60 blocks fails after its channel opened, every later session of the run goes back to 60, and the run says so.
+- The start of a session and the plan's `Prompt` line say when a turn's work can settle only more than 60 blocks after the open, and after how many.
+- The warning at the start of a session gives the time 1200 blocks take at the measured block time, where that is more than 25 minutes.
+- A search that read no live offer of any listed miner says that this tells little about the miners.
+
+**Not yet run live**
+
+- The longer texts. They rest on FLOP's SDK source, on the rule as the chain applies it (`SettlementExceedsCalibrationCap`), and on other accounts' channels seen on FLOPScan. The first live run will show whether the miners most often ready serve a turn of 9,000 tokens within the CLI's 60 seconds; if one doesn't, that session is refunded and the run goes back to the shorter texts.
+
 ## 0.4.6 (10 Dec 2026)
 
 Runs of 0.4.5 were reported to end on an API error where a failure with a miner would not have ended them. Three places in the auto-session could do that, and each is changed.

@@ -1,6 +1,6 @@
 {
   "name": "flop-testnet-toolkit",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "private": true,
   "description": "Security-first scripts for running a FLOP Testnet wallet with FLOP's official CLI: faucet claims, live miner checks and paid inference sessions",
   "type": "module",

@@ -186,14 +186,18 @@ export function startsOf(lines) {
 }
 
 // How many tokens of document one turn may carry on this miner. A channel can
-// only settle work as fast as the miner's calibrated rate, `cap` G_n a second,
-// and not at all past its 20 minutes. So the whole turn is kept to what settles
-// within cfg.settleSeconds, a twentieth of that, and its tariff (price times
-// work) to a tenth of the escrow. If any of the figures is unknown: none.
-export function documentRoom({ cap, gnPerToken, price, escrow }, cfg) {
+// only settle as much work as the miner's calibrated rate allows for the
+// blocks since it opened: `cap` G_n for each block, and nothing past its 1200
+// blocks. FLOP's CLI waits for that many blocks before it asks the miner to
+// settle. So the whole turn is kept to what may settle `wait` blocks after
+// the open (see settleWait; cfg.settleBlocks if none is given), and its
+// tariff (price times work) to a tenth of the escrow. If any of the figures
+// is unknown: none.
+export function documentRoom({ cap, gnPerToken, price, escrow, wait }, cfg) {
   const known = [cap, gnPerToken, price, escrow].every((n) => typeof n === "number" && Number.isFinite(n));
   if (!known || cap <= 0 || gnPerToken <= 0 || price < 0 || escrow <= 0) return 0;
-  const byTime = (cap * cfg.settleSeconds) / gnPerToken;
+  const blocks = Number.isFinite(wait) && wait > 0 ? wait : cfg.settleBlocks;
+  const byTime = (cap * blocks) / gnPerToken;
   const byTariff = price > 0 ? (escrow * 0.1) / (price * gnPerToken) : Infinity;
   return Math.max(0, Math.min(cfg.documentTokens, Math.floor(Math.min(byTime, byTariff)) - REPLY_TOKENS - 64));
 }
@@ -290,7 +294,40 @@ export function decide({ level, previous, levels, secondsLeft, balance, lag, cfg
   return { go: true, target, amount };
 }
 
-export const LIFETIME = 1200; // seconds a session's channel lasts (--max-duration); a session not settled by then has failed
+// The lifetime asked for a session's channel (--max-duration). FLOP's CLI turns
+// these seconds into blocks at the chain's nominal one block a second, so a
+// channel lasts 1200 blocks, however long the blocks take. On 10 Dec a block
+// took about 1.4 seconds, and a channel so lasted about 29 minutes.
+export const LIFETIME = 1200;
+export const WAIT_LEAST = 60; // blocks after the open by which any session's work may settle: the rule up to 0.4.6
+export const WAIT_MOST = 300; // the most blocks a session's work is sized to wait for
+const SETTLE_ROOM = 960; // blocks: the wait and the miner's slowest settling together stay within four fifths of the lifetime
+// How many blocks a settled channel took from its open to its settlement. Null if FLOPScan didn't say.
+export const blocksTaken = (s) => {
+  const from = Number(s?.openedBlock);
+  const to = Number(s?.statusBlockNumber);
+  return Number.isInteger(from) && Number.isInteger(to) && from > 0 && to >= from ? to - from : null;
+};
+// How many blocks after its open a session's work with this miner may wait to
+// settle. A channel settles at most the miner's rate times the blocks since it
+// opened, so the more work a turn does, the later it can settle, and the
+// settling itself (publishing the evidence, then the transaction) comes on
+// top. That part differs from miner to miner: on 10 Dec some took 170 blocks
+// from open to settlement and others 600. So the wait is what the miner's
+// slower settlings of the last 80 minutes leave of SETTLE_ROOM: the slowest
+// of them when there are fewer than twenty, else the one that 19 in 20 beat.
+// Never less than WAIT_LEAST, never more than WAIT_MOST, and WAIT_LEAST when
+// there are fewer than three to go by or FLOPScan gives no block numbers.
+export function settleWait(sessions, now) {
+  const taken = (sessions ?? [])
+    .filter((s) => s?.status === "settled" && now - Number(s.openedAt) <= JUDGE_TO * 60_000)
+    .map(blocksTaken)
+    .filter((n) => n !== null && n <= LIFETIME)
+    .sort((a, b) => a - b);
+  if (taken.length < 3) return WAIT_LEAST;
+  const slow = taken[Math.ceil(taken.length * 0.95) - 1];
+  return Math.max(WAIT_LEAST, Math.min(WAIT_MOST, SETTLE_ROOM - slow));
+}
 const JUDGE_FROM = 20; // minutes: by then a session has had that whole lifetime
 const JUDGE_TO = 80;
 const FRESH_MINUTES = 15;
@@ -298,8 +335,9 @@ const FRESH_MINUTES = 15;
 // A miner's recent record from FLOPScan's list of its channels, which covers
 // every session whichever account signed the settlement. Only sessions of
 // `low` to `high` FLOP count: a miner can settle large sessions and still
-// let small ones lapse. A session counts as settled if it settled within 20
-// minutes of opening, the time a channel of ours would last.
+// let small ones lapse. A session counts as settled if it settled within 1200
+// blocks of opening, the time a channel of ours would last (within 1200
+// seconds where FLOPScan gives no block numbers).
 //
 // Two tests, and a miner needs to pass one:
 //   soon  of its sessions opened 4 to 60 minutes ago, at least 9 in 10 have
@@ -317,7 +355,7 @@ const FRESH_MINUTES = 15;
 export function recordFrom(sessions, low, high, now) {
   const rows = sessions ?? [];
   const took = (s) => (Number(s.updatedAt) - Number(s.openedAt)) / 1000;
-  const inTime = (s) => s.status === "settled" && took(s) <= LIFETIME;
+  const inTime = (s) => s.status === "settled" && (blocksTaken(s) ?? took(s)) <= LIFETIME;
   const count = (from, to) => {
     const judged = rows.filter((s) => {
       const age = (now - Number(s.openedAt)) / 60_000;
@@ -544,6 +582,13 @@ export async function allOffers() {
   const offsets = [];
   for (let offset = 100; offset < total; offset += 100) offsets.push(offset);
   const rest = await pooled(offsets, 4, page);
+  // When the network is busy about one page in ten doesn't load. Those are asked for once more, two at a time.
+  const again = offsets.filter((_, i) => !rest[i]);
+  if (again.length && again.length <= offsets.length / 2) {
+    const more = await pooled(again, 2, page);
+    let at = 0;
+    for (let i = 0; i < rest.length; i += 1) if (!rest[i]) rest[i] = more[at++];
+  }
   const byMiner = new Map();
   let missed = 0;
   for (const body of [first, ...rest]) {
@@ -696,12 +741,13 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
     const sessions = await minerSessions(c.m.miner, now());
     // With the record comes the miner's calibrated rate, and so how much of a document one turn can carry there.
     const cap = capFrom(sessions, now());
-    const sized = sizing({ minEscrow: c.cheapest, cap, rate: c.rate });
-    return { record: recordFrom(sessions, sized.usual * 0.8, sized.lock * 4, now()), cap, ...sized, worth: worthOf(sized) };
+    const wait = settleWait(sessions, now());
+    const sized = sizing({ minEscrow: c.cheapest, cap, rate: c.rate, wait });
+    return { record: recordFrom(sessions, sized.usual * 0.8, sized.lock * 4, now()), cap, wait, ...sized, worth: worthOf(sized) };
   });
 
   const ranked = checked
-    .map((c, i) => ({ ...c, record: null, cap: 0, ...records[i] }))
+    .map((c, i) => ({ ...c, record: null, cap: 0, wait: WAIT_LEAST, ...records[i] }))
     .filter((c) => c.record && goodRecord(c.record) && c.lock <= amount)
     // The ones worth most first; among equals the better record (in steps of a tenth), then chance.
     .sort((a, b) => asked(b) - asked(a) || unused(b) - unused(a) || step(b.worth) - step(a.worth) || Math.floor(ratio(b) * 10) - Math.floor(ratio(a) * 10) || a.draw - b.draw);
@@ -730,6 +776,7 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
       fitting: mine.length,
       record: c.record,
       cap: c.cap, // for sizing the document: see documentRoom
+      wait: c.wait, // and how many blocks its work may wait to settle: see settleWait
       gnPerToken: rate?.gnPerToken ?? null,
       price: rate?.price ?? null,
       checkedAt: now(),
@@ -743,6 +790,7 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
   const leftOut = asking - candidates.length;
   log?.(`  ${listed.length} listed, ${asking} asking ${amount.toFixed(2)} FLOP or less${leftOut ? ` (${leftOut} left out: no good record a few minutes ago)` : ""}, ${ranked.length} of the ${checked.length} checked have a good record, ${picks.length} proved live`);
   if (asking === 0 && cheapestAsk) log?.(`  The lowest minimum any listed miner asks right now is ${cheapestAsk.flop.toFixed(2)} FLOP.`);
+  if (asking === 0 && !cheapestAsk && wanted.length) log?.("  (no live offer of a listed miner was read: the offer feed may not have loaded, so this says little about the miners)");
   if (feed.missed > 0) log?.(`  (${feed.missed} page${feed.missed > 1 ? "s" : ""} of the offer feed did not load)`);
   if (read.size === 0) {
     log?.(rates.size ? "  (FLOPScan's model list did not load; the one from the last search is used)" : "  (FLOPScan's model list did not load, so a session sends only a short prompt until a later search reads it)");
@@ -987,6 +1035,8 @@ export async function watch(cfg, deps) {
     accountAt: 0,
     head: 0,
     headAt: 0,
+    blockSeconds: 1, // how long a block takes: measured, see refreshHead
+    patient: true, // whether sessions are sized to wait for a miner's own settling time: see settleWait
     picks: [],
     planned: 0, // the most that could be locked; miners asking more are left out
     timed: false, // whether FLOP's CLI has been timed yet
@@ -1019,11 +1069,22 @@ export async function watch(cfg, deps) {
     state.account = await readAccount(node, cfg.address);
     state.accountAt = now();
   };
+  // The head, and how long a block takes, measured between two readings. The chain's
+  // nominal block time is one second; on 10 Dec a block took about 1.4. Until 0.4.6 the
+  // head was counted on at one block a second for up to ten minutes and longer through a
+  // session, which put it hundreds of blocks ahead. Offers are signed to expire about 540
+  // blocks on, so a search then took every offer to be about to expire and found no miner.
   const refreshHead = async () => {
-    state.head = await readHead(node);
-    state.headAt = now();
+    const head = await readHead(node);
+    const at = now();
+    if (state.headAt && head - state.head >= 10 && at - state.headAt >= 15_000) {
+      const each = (at - state.headAt) / 1000 / (head - state.head);
+      if (each >= 0.3 && each <= 12) state.blockSeconds = each;
+    }
+    state.head = head;
+    state.headAt = at;
   };
-  const headNow = () => state.head + Math.round((now() - state.headAt) / 1000); // blocks come once a second
+  const headNow = () => state.head + Math.floor((now() - state.headAt) / 1000 / state.blockSeconds);
 
   // The least a session locks now: the first of a run enough for the faucet's refill rule, later ones any miner's minimum.
   const floorNow = () => Math.max(cfg.minFlop, state.done.length === 0 ? FIRST_LEAST : 0);
@@ -1031,14 +1092,18 @@ export async function watch(cfg, deps) {
   // minimum, or ten times what the turn's compute prices at where that is more,
   // so that the document isn't cut short for the escrow's sake (see documentRoom).
   // `usual` is the same without the first session's extra. With `cap` null the
-  // miner's rate isn't known yet, and no document is counted.
-  const sizing = ({ minEscrow, cap, rate }) => {
-    const room = rate && cap > 0 && cfg.source?.text ? documentRoom({ cap, gnPerToken: rate.gnPerToken, price: rate.price, escrow: 1e9 }, cfg) : 0;
+  // miner's rate isn't known yet, and no document is counted. `wait` is how many
+  // blocks the work may wait to settle with this miner (see settleWait). After a
+  // session sized for a longer wait has failed, every later one in the run goes
+  // back to cfg.settleBlocks.
+  const waitNow = (wait) => (state.patient && Number.isFinite(wait) ? Math.max(cfg.settleBlocks, wait) : cfg.settleBlocks);
+  const sizing = ({ minEscrow, cap, rate, wait }) => {
+    const room = rate && cap > 0 && cfg.source?.text ? documentRoom({ cap, gnPerToken: rate.gnPerToken, price: rate.price, escrow: 1e9, wait: waitNow(wait) }, cfg) : 0;
     const tokens = room + REPLY_TOKENS + 64;
     const least = Math.max(minEscrow, rate ? rate.price * rate.gnPerToken * tokens * 10 : 0);
     return { lock: lockFor(least, floorNow()), usual: lockFor(least, cfg.minFlop), work: rate ? rate.gnPerToken * tokens : 0 };
   };
-  const sizeOf = (pick) => sizing({ minEscrow: pick.minEscrow, cap: pick.cap, rate: pick.gnPerToken > 0 && pick.price >= 0 ? { gnPerToken: pick.gnPerToken, price: pick.price } : null });
+  const sizeOf = (pick) => sizing({ minEscrow: pick.minEscrow, cap: pick.cap, wait: pick.wait, rate: pick.gnPerToken > 0 && pick.price >= 0 ? { gnPerToken: pick.gnPerToken, price: pick.price } : null });
   // What a session with this miner locks when `affordable` FLOP could be locked.
   // The first session of a run locks a little more if the balance allows.
   const lockOf = (pick, affordable) => {
@@ -1053,6 +1118,7 @@ export async function watch(cfg, deps) {
   const timedLag = (seconds) => Math.max(4, seconds) + 4; // plus looking up the model, signing and getting into a block
   const refreshPicks = async (quiet) => {
     state.picksAt = now(); // stamped first, so a failure isn't retried every second
+    await refreshHead().catch(() => {}); // offers are judged by how many blocks they still have
     // The most that could ever be locked: what the balance leaves at a dip a little
     // deeper than any seen lately, with a fast CLI. Asking for too much here costs
     // nothing: a miner whose minimum can't be afforded at the moment is simply not used.
@@ -1165,7 +1231,10 @@ export async function watch(cfg, deps) {
 
   // The prompt for a session with this miner, and why it is only a short question when a document could have gone.
   const promptOf = (pick, amount) => {
-    const asking = promptFor(documentRoom({ cap: pick.cap, gnPerToken: pick.gnPerToken, price: pick.price, escrow: amount }, cfg), cfg.source, deps.choose);
+    const wait = waitNow(pick.wait);
+    const asking = promptFor(documentRoom({ cap: pick.cap, gnPerToken: pick.gnPerToken, price: pick.price, escrow: amount, wait }, cfg), cfg.source, deps.choose);
+    // How many blocks after the open this turn's work can settle, at the miner's rate.
+    asking.wait = asking.document && pick.cap > 0 ? Math.ceil(((asking.tokens + REPLY_TOKENS + 64) * pick.gnPerToken) / pick.cap) : 0;
     if (!asking.document && cfg.source?.text && cfg.documentTokens > 0) {
       if (pick.gnPerToken === null || pick.price === null) asking.why = state.rates?.size ? "FLOPScan lists no rate for this miner's model" : "FLOPScan's model list did not load";
       else if (!(pick.cap > 0)) asking.why = "FLOPScan shows no recent rate for this miner";
@@ -1175,7 +1244,7 @@ export async function watch(cfg, deps) {
   };
   const promptNote = (p) => {
     if (!p.document) return `a short question${p.why ? ` (${p.why})` : ""}`;
-    return `a task about ${p.whole ? "" : "part of "}${p.document}, about ${p.tokens} tokens to read`;
+    return `a task about ${p.whole ? "" : "part of "}${p.document}, about ${p.tokens} tokens to read${p.wait > cfg.settleBlocks ? ` (its work can settle about ${p.wait} blocks after the open; this miner's record leaves room for that)` : ""}`;
   };
 
   // What FLOPScan shows for the channel an attempt opened. It is found by its
@@ -1409,7 +1478,7 @@ export async function watch(cfg, deps) {
         }
         if (outcome.done) return closing(outcome);
         await refreshAccount().catch(() => {});
-        // A session that failed took up to 25 minutes, and what was known about the other miners is as old.
+        // A session that failed took a channel's whole lifetime, and what was known about the other miners is as old.
         if (now() - tick > 90_000) await lookAgain();
         state.previous = null;
         state.lastTick = now(); // the attempt took time on purpose; that is not a pause
@@ -1438,7 +1507,7 @@ export async function watch(cfg, deps) {
     if (tick - state.picksAt > 600_000 || (state.picks.length === 0 && tick - state.picksAt > 120_000)) background("searching", () => refreshPicks(true));
     if (tick - state.freshAt > 40_000 && state.picks.length) background("busy", refreshFresh);
     else if (tick - state.accountAt > 300_000) background("busy", refreshAccount);
-    else if (tick - state.headAt > 600_000) background("busy", refreshHead);
+    else if (tick - state.headAt > 120_000) background("busy", refreshHead);
 
     if (tick - state.lastBeat >= cfg.beatMs) {
       state.lastBeat = tick;
@@ -1457,6 +1526,7 @@ export async function watch(cfg, deps) {
     while (state.searching || state.busy) await sleep(500);
     state.searching = true;
     try {
+      await refreshHead().catch(() => {}); // a session went by since the head was read
       state.picks = state.picks.filter((p) => !state.used.has(p.miner) && state.cooling.get(p.miner) !== Infinity);
       if (state.picks.length) await refreshFresh().catch(() => {});
       if (readyPicks().length === 0) await refreshPicks(false);
@@ -1507,7 +1577,8 @@ export async function watch(cfg, deps) {
     const asking = promptOf(pick, amount);
     const session = deps.runSession(pick, amount, asking.prompt);
     log(`SESSION STARTING at fee level ${x(level)}: ${flop(amount)} to ${pick.name} (${pick.slug}), with ${promptNote(asking)}.${most > 1 ? ` Session ${state.done.length + 1} of up to ${most}.` : ""}`);
-    log("Do not press Ctrl+C or close this window until it prints the result. That can take 25 minutes if the miner fails.");
+    // A channel lasts 1200 blocks, and FLOP's CLI has it refunded only after that.
+    log(`Do not press Ctrl+C or close this window until it prints the result. That can take ${Math.max(25, Math.ceil((LIFETIME * state.blockSeconds) / 60) + 4)} minutes if the miner fails.`);
     let landed = null; // when our open got into a block, seen as the account's nonce going up
     let lastLevel = level;
     let running = true;
@@ -1621,6 +1692,12 @@ export async function watch(cfg, deps) {
       log(`The session with ${pick.name} failed (${code || "no code"}: ${message || "no message"}).`);
       if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}.`);
       log(`Nothing is locked: ${result.channel || seen ? `the escrow of ${flop(amount)} is back in the wallet` : "no channel was opened"}. It cost ${flop(Math.max(0, spent))} in fees. Balance now ${flop(after.free)}.`);
+      // The text of this session was sized to settle later than the least. Whatever made it
+      // fail, the rest of the run takes no chance on that: its sessions carry the shorter text.
+      if ((result.channel || seen) && state.patient && asking.wait > cfg.settleBlocks) {
+        state.patient = false;
+        log(`For the rest of this run each session carries only as much text as may settle ${cfg.settleBlocks} blocks after its open.`);
+      }
       if (state.failures >= MAX_FAILURES) {
         log(`Stopping: ${state.failures} sessions have failed this way in this run.`);
         return { done: true, status: "stopped", reason: "failures", spent, locked: false, channel: seen?.channelId ?? result.channel ?? null, seen: seen?.status ?? null };
@@ -1745,7 +1822,7 @@ async function main() {
     source,
     documentTokens: numberOption("--document", 9000, 0, 9000), // the most tokens of the prompt file a session sends
     documentUnused: process.argv.includes("--document") && source === null,
-    settleSeconds: 60, // a session's work has to be settleable within this long: see documentRoom
+    settleBlocks: WAIT_LEAST, // the least blocks after the open by which a session's work may settle: see documentRoom and settleWait
     maxAttempts: 4,
     beatMs: 300_000,
     model,
