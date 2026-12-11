@@ -1,8 +1,8 @@
 // Keeps trying FLOP's Testnet faucet politely until one claim is paid,
 // following the CLI's own advice after every attempt.
 //
-//   npm run faucet:claim                       try for up to 120 minutes
-//   npm run faucet:claim -- --minutes 300      try for longer (at most 720)
+//   npm run faucet:claim                       try for up to 360 minutes
+//   npm run faucet:claim -- --minutes 720      try for longer (at most 720)
 //   npm run faucet:claim -- --nonce <number>   start from the nonce FLOP's
 //                                              CLI told you to retry with
 //
@@ -28,9 +28,15 @@ import { cryptoWaitReady } from "@polkadot/util-crypto";
 import { chain, readAccount } from "./auto.mjs";
 
 const launcher = fileURLToPath(new URL("./flop.mjs", import.meta.url));
-const EVERY_SECONDS = 30; // shortest pause between attempts, before jitter
-const QUEUED_SECONDS = 12; // pause before asking again about a claim the faucet holds in its queue, before jitter
-const MAX_UNCLEAR_IN_A_ROW = 5; // failures with no faucet answer before giving up
+// The pauses between attempts, in seconds. A wait the faucet names is always
+// kept: no attempt is made sooner than it asked, and none much later.
+const EVERY_SECONDS = 30; // before re-checking a claim whose outcome is uncertain, before jitter
+const QUEUED_SECONDS = 12; // before asking again about a claim the faucet holds in its queue, before jitter
+const REFUSED_SECONDS = 20; // the shortest after a claim the faucet turned away
+const UNSENT_SECONDS = [12, 12, 30, 60, 120, 300]; // after tries that sent no claim, in a row, before jitter
+const CLOSED_SECONDS = [60, 60, 120, 300]; // the same while the faucet says it is not paying
+const TALLY_EVERY = 25; // attempts between two lines that sum up the answers so far
+const MAX_STRANGE_IN_A_ROW = 5; // attempts that end before the faucet is asked, for no known reason, before giving up
 const SMALLEST_GRANT = 0.9; // FLOP: a rise of this much or more is a payment (the smallest grant is 1 FLOP)
 
 // Whether a payment arrived between two readings of the balance. `before` and
@@ -44,6 +50,40 @@ export const arrived = (before, after) => before !== null && after !== null && a
 export const queued = (result) =>
   result?.code === "FAUCET_OUTCOME_UNKNOWN" &&
   (result.status === 202 || result.reason === "grant_pending" || /grant still pending/i.test(String(result.message ?? "")));
+
+// What the faucet or FLOP's CLI said, from the CLI's message: the part before
+// its advice, without the note the CLI adds in brackets. It comes from the
+// network, so it is cut to one short line of plain characters, anything
+// shaped like an IP address is masked, and an error page is not shown at all.
+export function said(message, max = 200) {
+  let text = String(message ?? "").split(" Next: ")[0];
+  if (/<\s*(?:!doctype|html|head|body|title|script)\b/i.test(text)) return "an error page from the faucet's gateway (not shown)";
+  text = text
+    .replace(/\s*\(nonce [^)]*\)\.?\s*$/i, "")
+    .replace(/^(?:Error: )?Faucet request failed: /, "")
+    .replace(/^Error: /, "")
+    .replace(/[^\x20-\x7E]+/g, " ")
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, "[address]")
+    .replace(/\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b/gi, "[address]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
+// The answers of a run so far, as one line. `tally` counts them by kind.
+export function tallyLine(tries, tally) {
+  const parts = [
+    [tally.door, "turned away at the faucet's door"],
+    [tally.full, "refused with the faucet's queue full"],
+    [tally.unsent, "sent no claim"],
+    [tally.closed, "while the faucet was not paying"],
+    [tally.queued, "with the claim in the queue"],
+    [tally.uncertain, "with an uncertain outcome"],
+    [tally.other, "refused for another reason"],
+  ].filter(([count]) => count > 0).map(([count, what]) => `${count} ${what}`);
+  return `  So far: ${tries} attempt${tries === 1 ? "" : "s"}${parts.length ? `. ${parts.join(", ")}.` : "."}`;
+}
+const newTally = () => ({ door: 0, full: 0, unsent: 0, closed: 0, queued: 0, uncertain: 0, other: 0 });
 
 function option(name, fallback, min, max) {
   const at = process.argv.indexOf(name);
@@ -159,7 +199,10 @@ export async function balanceOf(address) {
 export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonce }, attempt: ask = attempt, balance, sleep = pause, log = console.log, now = Date.now, random = Math.random }) {
   const deadline = now() + minutes * 60_000;
   const stamp = () => new Date(now()).toLocaleTimeString();
-  let unclear = 0;
+  state.tally ??= newTally();
+  const heard = new Set(); // the faucet's answers already printed
+  let idle = 0; // attempts in a row that sent no claim
+  let strange = 0; // attempts in a row where FLOP's CLI ended early for a reason not known here
   try {
     let before = await balance(); // the balance before the first attempt
     log(`Trying FLOP's Testnet faucet for up to ${minutes} min${nonce ? `, starting with nonce ${nonce}` : ""}. Press Ctrl+C to stop.`);
@@ -203,28 +246,45 @@ export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonc
         finish(1, [`[${stamp()}] Attempt ${tries}: this wallet has reached the faucet's limit for one wallet in 24 hours. It can claim again at ${result.next_eligible_at}.`]);
       }
 
-      // Work out the next nonce exactly as the CLI advises.
+      // What kind of answer this is, and the next nonce exactly as the CLI advises.
+      //   queued, uncertain  the faucet may hold the claim: only that same claim is asked about again
+      //   door, full         the claim was sent and turned away, before the faucet's queue or by it
+      //   unsent             no claim was sent: the CLI could not read the faucet's status first
+      //   closed             no claim was sent: the faucet says it is not paying right now
+      const advisedNonce = next.match(/--nonce (\d+)/)?.[1];
+      let kind;
       let why;
       if (/do not sign a new one/.test(next)) {
         nonce = String(result.nonce); // uncertain: only ever re-check this same claim
+        kind = waiting ? "queued" : "uncertain";
         why = waiting ? "not paid yet, asking again about the same claim" : "outcome uncertain, re-checking the same claim";
-        unclear = 0;
       } else if (/without --nonce/.test(next)) {
         nonce = undefined; // nothing was paid; the CLI says to claim fresh
+        kind = "other";
         why = "nothing paid, claiming fresh";
-        unclear = 0;
-      } else if (/--nonce (\d+)/.test(next)) {
-        nonce = next.match(/--nonce (\d+)/)[1];
-        why = "nothing paid";
-        unclear = 0;
+      } else if (result.faucet_status !== undefined) {
+        if (advisedNonce) nonce = advisedNonce;
+        kind = "closed";
+        why = "the faucet is not paying right now, no claim sent";
+      } else if (/nothing was sent to the faucet/i.test(next) || /release check unavailable/i.test(message)) {
+        if (advisedNonce) nonce = advisedNonce;
+        kind = "unsent";
+        why = /release check/i.test(message) ? "no claim sent, FLOP's CLI could not reach flop.network" : "no claim sent, the faucet's status could not be read";
+      } else if (advisedNonce) {
+        nonce = advisedNonce;
+        kind = /edge did not forward/i.test(next) ? "door" : result.reason === "faucet_busy" ? "full" : "other";
+        why = kind === "door" ? "turned away at the faucet's door, nothing paid" : kind === "full" ? "the faucet's queue was full, nothing paid" : "nothing paid";
       } else if (result.retryable === true) {
-        why = "faucet not open yet, nothing sent"; // keep the current nonce choice
-        unclear = 0;
+        kind = "other"; // keep the current nonce choice
+        why = "nothing paid";
       } else if (result.status === undefined) {
-        unclear += 1; // the faucet was not reached, so nothing was sent
-        why = `faucet not reached (${unclear}/${MAX_UNCLEAR_IN_A_ROW})`;
-        if (unclear >= MAX_UNCLEAR_IN_A_ROW) {
-          finish(1, [`[${stamp()}] Attempt ${tries}: the faucet could not be reached ${unclear} times in a row. Stopping:`, message]);
+        // FLOP's CLI ended before it asked the faucet, for a reason this script
+        // doesn't know. It may pass, or it may be the wallet settings: a few tries, then stop.
+        strange += 1;
+        kind = "unsent";
+        why = `FLOP's CLI did not get to the faucet (${strange}/${MAX_STRANGE_IN_A_ROW})`;
+        if (strange >= MAX_STRANGE_IN_A_ROW) {
+          finish(1, [`[${stamp()}] Attempt ${tries}: FLOP's CLI did not get to the faucet ${strange} times in a row. Stopping:`, message]);
         }
       } else {
         finish(1, [
@@ -236,18 +296,27 @@ export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonc
             : []),
         ]);
       }
+      state.tally[kind] += 1;
+      idle = kind === "unsent" || kind === "closed" ? idle + 1 : 0;
+      if (!/^FLOP's CLI did not get/.test(why)) strange = 0;
 
-      // FLOP's own wait comes first. A long wait (such as a cooldown) is kept
-      // as given, plus a few seconds, so the next try is not too early.
+      // How long to wait. The faucet's own wait always stands: the next try
+      // comes a few seconds after it, never before. Without one, or with a
+      // shorter one, the pause depends on the kind of answer. A try that sent
+      // no claim is repeated soon, then less often while that goes on.
       const advisedRaw = Number(result.retry_after_seconds ?? 0);
       const advised = Number.isFinite(advisedRaw) && advisedRaw > 0 ? advisedRaw : 0;
-      // A claim in the queue is asked about again sooner: the faucet already has it.
-      const every = waiting ? Math.max(QUEUED_SECONDS, advised) : EVERY_SECONDS;
-      const waitMs =
-        advised > EVERY_SECONDS
-          ? Math.round(advised * 1000 + 5_000 + random() * 55_000)
-          : Math.max(Math.round(every * 1000 * (0.8 + random() * 0.4)), advised > 0 ? advised * 1000 + 1_000 : 0); // never sooner than the faucet asked
+      const draw = random();
+      const spread = 0.8 + draw * 0.4;
+      const steps = kind === "closed" ? CLOSED_SECONDS : UNSENT_SECONDS;
+      const own =
+        kind === "queued" ? QUEUED_SECONDS * spread
+        : kind === "uncertain" ? EVERY_SECONDS * spread
+        : kind === "unsent" || kind === "closed" ? steps[Math.min(idle, steps.length) - 1] * spread
+        : REFUSED_SECONDS + 1 + draw * 4;
+      const waitMs = Math.round(Math.max(own, advised > 0 ? advised + 1 + draw * 4 : 0) * 1000);
       const left = deadline - now();
+      const asked = advised > 0 && kind !== "queued" ? ` (the faucet asks to wait ${duration(advised)})` : "";
 
       if (advised * 1000 > left) {
         const cooldown = /cooldown/i.test(String(result.reason ?? ""));
@@ -268,22 +337,32 @@ export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonc
           ...(nonce ? [`  To carry on from here: ${npm} run faucet:claim -- --nonce ${nonce} --minutes 720`] : []),
         ]);
       }
-      log(`[${stamp()}] Attempt ${tries}: ${label}, ${why}. Next try in ${duration(waitMs / 1000)}.`);
+      log(`[${stamp()}] Attempt ${tries}: ${label}, ${why}${asked}. Next try in ${duration(waitMs / 1000)}.`);
+      // The faucet's own words, the first time each is seen.
+      const words = kind === "queued" ? "" : said(message);
+      if (words && !heard.has(words) && heard.size < 20) {
+        heard.add(words);
+        log(`  The answer was: ${words}`);
+      }
+      if (idle === 5) log("  Five attempts in a row sent no claim. If this goes on, check this PC's internet connection. Still trying, less often.");
+      if (tries % TALLY_EVERY === 0) log(tallyLine(tries, state.tally));
       await sleep(waitMs);
     }
   } catch (end) {
     if (!(end instanceof Finished)) throw end;
     for (const line of end.lines) log(line);
+    if (end.code !== 0 && state.tries >= 3) log(tallyLine(state.tries, state.tally));
     return end.code;
   }
 }
 
 async function main() {
-  const minutes = option("--minutes", 120, 1, 720);
+  const minutes = option("--minutes", 360, 1, 720);
   const nonce = nonceOption(); // undefined: the CLI picks a fresh nonce and checks the faucet is open first
-  const state = { tries: 0, lastSent: nonce };
+  const state = { tries: 0, lastSent: nonce, tally: newTally() };
   process.on("SIGINT", () => {
     console.log(`\nStopped by you after ${state.tries} attempt(s).`);
+    if (state.tries >= 3) console.log(tallyLine(state.tries, state.tally));
     if (state.lastSent) {
       console.log(`Last nonce sent: ${state.lastSent}. To see whether a payment arrived: ${npm} run balance`);
       console.log("To check that attempt with the faucet, without claiming again:");

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.9 (11 Dec 2026)
+
+On the evening of 11 Dec the faucet turned agents' claims away before its queue for hours (`The claim queue is full. This attempt did not reach the faucet.`). The claim helper followed FLOP's rules, but it was slower than they require and it hid what the faucet said. Nothing here makes it ask sooner than the faucet's own wait.
+
+**Changed**
+
+- Faucet helper: after a claim the faucet turns away, the next try comes 1 to 5 seconds after the wait the faucet named, and at least 21 seconds after the last one. Up to 0.4.8 a wait above 30 seconds got 5 to 60 seconds added, and a shorter one became 24 to 36 seconds.
+- Faucet helper: a try that sent no claim, because FLOP's CLI could not read the faucet's `/limits` or `/chain` first, is repeated after about 12 seconds instead of 30. If that goes on, the pauses grow: 12, 12, 30, 60, 120 and then 300 seconds.
+- Faucet helper: it no longer stops when the faucet can't be reached five times in a row. It goes on until its time is up, less often, and after five such tries it says to check the connection. It still stops after five tries that end before the faucet is asked for a reason it doesn't know, since that can be the wallet settings.
+- Faucet helper: while the faucet says it is not paying (its limit for the day is full, say), tries are a minute or more apart.
+- Faucet helper: it tries for 6 hours by default, up from 2. `--minutes` still sets it, up to 720.
+- Faucet helper: each line says what kind of answer it was (turned away at the faucet's door, refused with its queue full, no claim sent) and the wait the faucet asked for. The faucet's own words are printed the first time each is seen: on one line, cut to 200 characters, with anything shaped like an IP address masked, and never an error page. Every 25 attempts, and at the end of a run that wasn't paid, one line counts the answers by kind.
+- README: the faucet's limits for one connection (3 grants for an IP address and 20 for a range of addresses in 24 hours), and what the helper does on a night like this.
+
+**Tested**
+
+- Through FLOP's real CLI 0.11.2 and SDK 0.16.1 against a stand-in faucet: a claim turned away at the door with the real faucet's words and then taken in, a `/limits` and a `/chain` that fail at first, and the scenes of 0.4.8 again.
+
+**Not yet run live**
+
+- A claim the real faucet takes into its queue.
+
 ## 0.4.8 (11 Dec 2026)
 
 FLOP's faucet now has a queue for agents' claims, and new rules for refills. This release moves to the CLI that uses the queue.
