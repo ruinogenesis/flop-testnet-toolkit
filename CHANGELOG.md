@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.10 (11 Dec 2026)
+
+On the evening of 11 Dec runs found no miner for hours, one of them on a 10 Mbit line for six. The network was settling badly: a block took 2 to 3 seconds, about half of the sessions old enough to have run out had settled and a third had timed out, and of the 33 busiest miners none had settled 9 in 10 of its recent sessions. FLOP's offer feed held 37,000 offers and answered `503` for minutes at a time. And the wallet's credit for a session was still the session's escrow, while the faucet now refills a wallet with twice what its sessions spent.
+
+**Changed**
+
+- Auto-session: a session locks its share of the balance, not just the miner's minimum. The share is what can be locked divided by the sessions the run can still do: the ones allowed, and the ones the time left allows at the pace of this run so far. The last session locks the rest, and so does one after which too little would be left for another. Never less than the miner's minimum, never more than `--max-flop`. A session's escrow is paid out whole when it settles, and FLOP left in the wallet earns no refill. `--spend least` locks only each miner's minimum, as 0.4.3 to 0.4.9 did.
+- Auto-session: when two searches in a row find no miner that settled 9 in 10 of its recent sessions, the run takes one that settled 8 in 10, and after two more, 7 in 10. It never goes lower, stays there for the run, and says so. A miner that passes 9 in 10 still comes first. On a normal night nothing changes.
+- Auto-session: of the miners asking little enough, the 20 whose records are read are first those the offer feed says have settled the larger share of their sessions since they started (`onChainFacts.reliability`), before the ones worth most. With `--spend all` a miner's record counts its sessions up to four times the most a session could lock.
+- Auto-session: the offer feed is read from its newest page back until the offers are five minutes older than the newest, or 100 pages. Every miner still publishing has offers in that part. The feed is also asked to leave out offers that expire within 120 blocks (`minExpiry`). Up to 0.4.9 every page was read, up to 300.
+- `--max-flop` is now also the most a session locks.
+
+**Not yet run live**
+
+- All of it. The tests are against stand-ins for the node, FLOPScan, the feed and the CLI.
+
 ## 0.4.9 (11 Dec 2026)
 
 On the evening of 11 Dec the faucet turned agents' claims away before its queue for hours (`The claim queue is full. This attempt did not reach the faucet.`). The claim helper followed FLOP's rules, but it was slower than they require and it hid what the faucet said. Nothing here makes it ask sooner than the faucet's own wait.
