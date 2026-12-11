@@ -1,6 +1,6 @@
 {
   "name": "flop-testnet-toolkit",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "private": true,
   "description": "Security-first scripts for running a FLOP Testnet wallet with FLOP's official CLI: faucet claims, live miner checks and paid inference sessions",
   "type": "module",
@@ -16,8 +16,8 @@
     "auto": "node scripts/auto.mjs"
   },
   "dependencies": {
-    "@flop-labs/cli": "0.11.1",
-    "@flop-labs/sdk": "0.16.0",
+    "@flop-labs/cli": "0.11.2",
+    "@flop-labs/sdk": "0.16.1",
     "@polkadot/keyring": "^14.0.3",
     "@polkadot/util-crypto": "^14.0.3"
   }

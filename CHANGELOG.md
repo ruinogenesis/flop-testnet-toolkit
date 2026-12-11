@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.8 (11 Dec 2026)
+
+FLOP's faucet now has a queue for agents' claims, and new rules for refills. This release moves to the CLI that uses the queue.
+
+**Changed**
+
+- Pinned versions: FLOP's CLI 0.11.2 and SDK 0.16.1, from 0.11.1 and 0.16.0. Nothing else in the lock file changes. From 0.16.1 the SDK sends a claim with `async: true` when the faucet's `/chain` offers it. The faucet answers with a receipt, and the SDK asks `/status` about that receipt for up to 30 seconds instead of sending the claim again; it follows no address the faucet gives it. The CLI also tries once more by itself when the faucet's edge is busy. Between the two CLI versions `session run` is the same as this toolkit uses it: its one changed line is in the `--new-wallet` branch, which the launcher refuses. The SDK's one change on a session's path is in the request to close: the miner may now answer that it has accepted the close, and the SDK then reads the settlement from the chain's finalized blocks, as it already did when that request failed.
+- Faucet helper: a claim that is still in the queue when the CLI stops asking is reported as `claim in the faucet's queue`, and asked about again after about 12 seconds with the same nonce. Up to 0.4.7 it would have been shown as an uncertain outcome every 30 seconds. A longer wait the faucet names is kept, and no attempt is made sooner than the faucet asked.
+- Faucet helper: when the faucet refuses a refill because no session has settled since the last grant, the helper says so and names the command to run first.
+- Auto-session: with a balance too low for any miner at a fee level of 1x, the plan says `never with this balance` and names the claim command. It used to give a level below 1x, which the network never reaches.
+- README: the faucet's rules as its page gave them on 11 Dec. A refill is twice the spend on sessions since the last grant and at least 10 FLOP, needs a settled session since that grant, and has no fixed wait. The quick start no longer says to claim once every 24 hours.
+
+**Fixed**
+
+- Auto-session: a message about a channel that is still open spoke of "the channel's 20 minutes". A channel lasts 1200 blocks, which is longer than 20 minutes when blocks are slow.
+
+**Tested**
+
+- The helper was run through FLOP's real CLI 0.11.2 and SDK 0.16.1 against a stand-in faucet on the same machine, with a wallet made for the test: a claim paid within one call; a claim that waits in the queue through several calls, each asking with the same nonce; a busy edge; a faucet that offers no queue; and a refusal for missing spend.
+
+**Not yet run live**
+
+- A claim through the real faucet's queue, and a session with CLI 0.11.2.
+
 ## 0.4.7 (10 Dec 2026)
 
 From the first live run of 0.4.6, and from FLOPScan and FLOP's SDK read after it.

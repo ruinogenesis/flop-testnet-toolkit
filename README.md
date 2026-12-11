@@ -2,7 +2,7 @@
 
 Security-first command-line scripts for using a wallet on the **FLOP Labs Testnet**, a decentralized network where independent miners sell verified LLM inference. They claim Testnet FLOP from the faucet, find miners that are serving right now, and run paid inference sessions that settle on-chain, by hand or by themselves at a moment when the network's fees are low. Everything goes through FLOP's official CLI and your own wallet file: no AI agent, no API keys, no other services.
 
-Node.js 22 · FLOP CLI 0.11.1 · no other accounts needed
+Node.js 22 · FLOP CLI 0.11.2 · no other accounts needed
 
 > **Formerly `flop-claude-agent` (retired).** Until 3 Dec 2026 this repo was called `flop-claude-agent` and held a Claude-powered agent that paid for FLOP inference through a gateway key. FLOP's wallet route needs no AI agent and no API keys, so the agent, its Anthropic and gateway dependencies and their keys were removed, and the repo was renamed `flop-testnet-toolkit`. The agent code stays in the git history (commit `1e5f912` and earlier). See [CHANGELOG.md](CHANGELOG.md).
 
@@ -11,7 +11,7 @@ Node.js 22 · FLOP CLI 0.11.1 · no other accounts needed
 - **Secrets stay out of child processes.** The CLI launcher builds a clean environment. It passes on only an allowlist from `.env` and drops every variable that looks like a credential, including any set by a parent tool. It refuses commands that export, import or print keys. With the wallet attached it runs two commands only, `session run` and `faucet request`, and none of the CLI's other signing commands.
 - **An offline wallet check.** It confirms that the wallet file and password match, then prints only the public address and key type. It sends nothing over the network.
 - **A balance check without the password.** It reads only the public address from the wallet file.
-- **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. The faucet pays from a queue, so a payment can land after an answer that was unclear or never came: before each attempt the helper reads the balance from FLOP's public node and stops as soon as a payment has arrived. On a cooldown, it reports the exact time the wallet can claim again.
+- **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. Since 0.4.8 a claim goes into the faucet's queue for agents, where it keeps its place while the helper asks about it. A payment can land after an answer that was unclear or never came: before each attempt the helper reads the balance from FLOP's public node and stops as soon as a payment has arrived. When the faucet names a wait, it reports the exact time the wallet can claim again.
 - **A live miner scout.** It reads the last 30 minutes of channel activity on FLOPScan and derives each channel's ID (BLAKE2b-256) to match opens with settlements and refunds. It prefers miners settling signed offers of your size and holding a live offer you can use. For force-opens, it judges miners only on force-opens: whether they accepted, settled or refused. It also reads the network's fee level and checks the best endpoints live: each has to answer a fresh challenge with a proof signed by the session key its own signed offers name. Then it prints a ready command and a backup, built only from values that have the shape of an address, an https endpoint and a model name. It is read-only and never touches the wallet.
 
 - **Sessions that open themselves, sized for the compute they do.** A session counts for the compute its miner verifiably did, and for no more than its escrow. So `npm run auto` locks each miner's minimum and no more, and runs sessions one after another, each with a different miner where it can, while the balance lasts. It prefers miners that do the most compute for each FLOP locked, has the model read a long part of a text file of yours, opens when the network's fee level is low, keeps back enough that a late landing can't make an open fail, confirms each miner with FLOP's own offer check first, and stops after any failure that costs FLOP. It never reads the password: it starts the same launcher command you would type.
@@ -24,7 +24,7 @@ flowchart LR
     S -->|public data| P[("FLOPScan, offer feed, FLOP's node,<br/>miner directory, miner endpoints")]
     S -->|ready command| U
     U --> L["scripts/flop.mjs<br/>locked-down launcher"]
-    L -->|wallet file + password only| CLI["FLOP CLI 0.11.1"]
+    L -->|wallet file + password only| CLI["FLOP CLI 0.11.2"]
     CLI -->|escrow, settle, faucet claim| N[("FLOP Testnet chain")]
     CLI -->|prompt, verified reply| M[("Miner endpoint")]
 ```
@@ -74,7 +74,7 @@ Every transaction's fee is its weight times the network's **fee level** (`Transa
 
 The level climbs up to about 3% a block while blocks are full and falls up to about 9% a block when they aren't. With one block a second, that makes a sawtooth: on 6 Dec it ran between roughly 100x and 600x, with a dip every minute or two. How deep the dips go changes through the day: in one two-hour stretch that afternoon the level never fell below 177x.
 
-Runtime 1014049, live since 7 Dec, caps the level at 100x, and FLOP's CLI 0.11.1 refuses to open a session above 50x. In the first hours after the upgrade the level sat at 1x. The rest of this section describes the busy days before it, which can come back.
+Runtime 1014049, live since 7 Dec, caps the level at 100x, and FLOP's CLI 0.11.2 refuses to open a session above 50x. In the first hours after the upgrade the level sat at 1x. The rest of this section describes the busy days before it, which can come back.
 
 Three things follow:
 
@@ -159,6 +159,8 @@ On the evening of 9 Dec 2026 a dry run of 0.4.3 with a full balance found 249 mi
 
 Later that evening 0.4.4 ran live from Windows with a 10 FLOP wallet and a text file of its own. Two sessions settled, with miners serving a 14B model; FLOPScan credited each with about a hundred thousand G_n, for a few thousand tokens of text read. The script's cautious count of those tokens came out about 40% above the real one, so the plan's `Work` figure is an upper bound. The third open, with a miner serving the 32B model, was refused by the chain with `MinerCapacityFullyReserved`, which cost the open fee and nothing else; the run stopped there, as it then did after any failure with a cost. Started again, it chose another 32B miner, and the chain refused that open too. 0.4.5 checks a miner's capacity before opening, and goes on after such a refusal. Runs of 0.4.5 were then reported to end on an API error, and 0.4.6 goes on after a failed session that leaves nothing locked and tries a failed read at the start again. On 10 Dec 0.4.6 ran live: its sessions settled, and an open the chain rejected because another session had used the offer first cost its fee and did not end the run. That run showed two more things. The miners most often ready had low calibrated rates, and their sessions carried about a fifth of the text the faster miners got, because every session was sized to settle 60 blocks after its open whatever the miner; they settled hundreds of blocks later anyway. And three searches that followed long sessions found no offers at all: the script counted the head on at a block a second while blocks took about 1.4, so by then it took every offer to be about to expire. 0.4.7 sizes the text by each miner's own settling times and measures how long a block takes. Their tests add: a miner that settles everything slowly, one that settles too late, one that stopped settling, a busy miner whose channels fill several pages, a search that reaches a good miner behind twenty poor ones, the plan's pace, a miner whose capacity fills up, a refused open, a session refunded after its miner's endpoint failed, the same with FLOPScan down or behind, an escrow that didn't come back, a balance that can't be read, three failures in a run, an endpoint error before any channel, miner lists and a node that fail at the start, miners that settle fast and slowly with the text each gets, a failed session after which the texts get shorter, slow blocks with a long session before a search, and a page of the offer feed that loads at the second try.
 
+On 11 Dec FLOP's faucet page gave new rules for refills. A refill is twice what the wallet spent on sessions since its last grant, and 10 FLOP at the least. It needs a session that settled since that grant, with 0.425 FLOP or more paid to miners. It has no fixed wait, and one wallet can receive up to 1,000 FLOP in 24 hours. So a wallet can claim before a run and again after it. The faucet also takes agents' claims into a queue: it answers with a receipt, and the CLI asks about that receipt instead of sending the claim again. FLOP's CLI does this from 0.11.2, and 0.4.8 moves to it. The claim helper was then run through FLOP's real CLI and SDK against a stand-in faucet on the same machine: a claim paid within one call, one that waits in the queue through several calls and is asked about with the same nonce each time, a busy faucet, a faucet without the queue, and a refusal because no session had settled. A claim through the real faucet's queue has not been run yet.
+
 ## Quick start
 
 You need Node.js 22 or later.
@@ -168,7 +170,7 @@ npm ci --ignore-scripts        # exactly the versions in package-lock.json: FLOP
 cp .env.example .env           # then set your wallet file path and password
 npm run wallet:check           # offline: do the file and password match?
 npm run balance                # your balance and FLOPScan link
-npm run faucet:claim           # once every 24 hours
+npm run faucet:claim           # before a run, and again once a session has settled
 npm run auto -- --dry-run      # the hands-off way: check everything, spend nothing
 npm run auto -- --prompt-file path/to/a-long-text.txt   # sessions one after another while the balance lasts
 ```
@@ -181,7 +183,7 @@ Without `--prompt-file` each session asks one short question, which is far less 
 |---|---|---|
 | `npm run wallet:check` | Offline wallet file and password check | Wallet settings |
 | `npm run balance` | Balance and FLOPScan link, without the password | `FLOP_KEYSTORE` |
-| `npm run faucet:claim` | Claims Testnet FLOP; options `--minutes N` (max 720) and `--nonce N` | Wallet settings |
+| `npm run faucet:claim` | Claims Testnet FLOP and waits for the payment; a refill needs a settled session since the last grant; options `--minutes N` (max 720) and `--nonce N` | Wallet settings |
 | `npm run scout` | Ranks miners by recent settled sessions of your size, offers first, checks the best live and prints a command plus a backup; options `--amount`, `--minutes`, `--model`, `--top` | Nothing |
 | `npm run auto` | Waits for a low fee level, then runs sessions through signed offers, one after another at each miner's minimum, and reports each result and the totals; `--dry-run` checks everything and spends nothing | Wallet settings (the password only reaches FLOP's CLI) |
 | `npm run flop -- …` | FLOP's official CLI, with a clean environment | Nothing |
@@ -245,5 +247,5 @@ Everything lives in `.env`. Copy `.env.example` to start.
 ## Status
 
 - **Testnet only.** FLOP's Testnet tokens are for testing.
-- **Pinned to FLOP CLI 0.11.1 and the SDK it uses, 0.16.0**, the versions these steps were tested with. Update it when FLOP announces a required change. If a command stops with `RUNTIME_INCOMPATIBLE`, FLOP has upgraded the network and the CLI needs a newer release; nothing was signed or sent.
+- **Pinned to FLOP CLI 0.11.2 and the SDK it uses, 0.16.1.** Sessions were run live with 0.11.1 and 0.16.0; the newer pair was read change by change before the move, and its faucet claim was run against a stand-in faucet. Update it when FLOP announces a required change. If a command stops with `RUNTIME_INCOMPATIBLE`, FLOP has upgraded the network and the CLI needs a newer release; nothing was signed or sent.
 - The earlier AI agent was removed in 0.2.0; see the note at the top and [CHANGELOG.md](CHANGELOG.md).

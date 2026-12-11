@@ -811,7 +811,7 @@ const launcher = projectFile("scripts/flop.mjs");
 // calibrated rate, and the chain refuses an open that doesn't fit:
 // computeChannel.MinerCapacityFullyReserved. A refused open still pays its
 // fee, so FLOP's SDK reads the miner's capacity before an open, and so does
-// this. FLOP's CLI 0.11.1 doesn't, for an open with a signed offer.
+// this. FLOP's CLI 0.11.2 doesn't, for an open with a signed offer.
 //
 // `room` is what the SDK reads, at the last finalized block: { fits, reason }.
 // This turns it into a plain answer: fits (true or false) and why not, or null
@@ -1348,8 +1348,10 @@ export async function watch(cfg, deps) {
     ...(most > 1 ? [`Sessions      up to ${most}, one after another, each with a different miner where it can${covered > 0 && ready.length ? `; this balance covers about ${Math.min(most, covered)}, and at about ${lasting(pace)} each the time given covers about ${inTime}` : ""}`] : []),
   ];
   plan.push(`Fee level     ${x(levelNow)} now`);
-  if (targetNow <= 0) {
+  // The fee level is never below 1x, so a level under that is one the balance can't reach.
+  if (targetNow < 1) {
     plan.push(`Goes when     never with this balance: ${flop(least)} is the least ${whose}, and the fee has to fit on top of that`);
+    plan.push(`              To go on, claim from the faucet first: ${process.platform === "win32" ? "npm.cmd" : "npm"} run faucet:claim`);
   } else {
     const reason =
       afford < dip
@@ -1714,7 +1716,7 @@ export async function watch(cfg, deps) {
     }
     log(`The session did NOT settle (${code || "no code"}: ${message || `the CLI ended without a result, exit ${run.code}`}).`);
     const locked = spent > amount * 0.9; // the escrow hasn't come back
-    if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}${seen.status === "open" ? ": the escrow stays locked until the miner settles it or the channel's 20 minutes pass" : ""}.`);
+    if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}${seen.status === "open" ? ": the escrow stays locked until the miner settles it or the channel's ${LIFETIME} blocks pass" : ""}.`);
     else if (seen === null) log("FLOPScan shows no channel opened by this wallet with this miner since the attempt began.");
     else log("FLOPScan did not answer, so the channel could not be looked up.");
     if (locked) {
