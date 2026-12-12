@@ -20,12 +20,12 @@
 // and stops as soon as a payment has arrived, without asking the faucet again.
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
-import { chain, readAccount } from "./auto.mjs";
+import { chain, localDay, readAccount } from "./auto.mjs";
 
 const launcher = fileURLToPath(new URL("./flop.mjs", import.meta.url));
 // The pauses between attempts, in seconds. A wait the faucet names is always
@@ -356,22 +356,36 @@ export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonc
   }
 }
 
+// Prints a line and adds it to a log file, each of its lines with the date on
+// this PC's clock. The helper's lines go to claim.log beside auto.log this
+// way: a PowerShell transcript of a night turned out to hold none of them.
+export function logTo(file, print = console.log, now = Date.now) {
+  return (line) => {
+    print(line);
+    try {
+      const dated = String(line).split("\n").filter((part) => part.trim()).map((part) => `${localDay(now())} ${part}`);
+      if (dated.length) appendFileSync(file, `${dated.join("\n")}\n`);
+    } catch {}
+  };
+}
+
 async function main() {
   const minutes = option("--minutes", 360, 1, 720);
   const nonce = nonceOption(); // undefined: the CLI picks a fresh nonce and checks the faucet is open first
   const state = { tries: 0, lastSent: nonce, tally: newTally() };
+  const log = logTo(fileURLToPath(new URL("../claim.log", import.meta.url)));
   process.on("SIGINT", () => {
-    console.log(`\nStopped by you after ${state.tries} attempt(s).`);
-    if (state.tries >= 3) console.log(tallyLine(state.tries, state.tally));
+    log(`\nStopped by you after ${state.tries} attempt(s).`);
+    if (state.tries >= 3) log(tallyLine(state.tries, state.tally));
     if (state.lastSent) {
-      console.log(`Last nonce sent: ${state.lastSent}. To see whether a payment arrived: ${npm} run balance`);
-      console.log("To check that attempt with the faucet, without claiming again:");
-      console.log(`  ${npm} run flop -- --wallet --network testnet faucet request --nonce ${state.lastSent}`);
+      log(`Last nonce sent: ${state.lastSent}. To see whether a payment arrived: ${npm} run balance`);
+      log("To check that attempt with the faucet, without claiming again:");
+      log(`  ${npm} run flop -- --wallet --network testnet faucet request --nonce ${state.lastSent}`);
     }
     process.exit(130);
   });
   const address = await walletAddress();
-  process.exit(await claim({ minutes, nonce, state, balance: () => balanceOf(address) }));
+  process.exit(await claim({ minutes, nonce, state, log, balance: () => balanceOf(address) }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

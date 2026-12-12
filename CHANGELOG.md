@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.11 (12 Dec 2026)
+
+On the night of 12 Dec runs of 0.4.10, started one after another by a loop, each ended after one or two sessions with most of the balance unspent. The log showed three different stops. Two were over an open that FLOP's CLI reported as `offer open outcome unknown`: FLOPScan showed no channel, the wallet's nonce and balance had not moved, and the open never landed. One was over a session whose channel was still open when the CLI gave up with `cooperative settlement outcome unknown`; its miner settled it later the same hour. In each case the run stopped at once, as it was built to. And with `--max-flop 5` the sessions shared out those 5 FLOP between them, so most locked well under 1 FLOP.
+
+**Changed**
+
+- Auto-session: an open whose outcome FLOP's CLI can't tell, with no channel on FLOPScan and the wallet's nonce and balance unchanged, no longer stops the run. The wallet's nonce is read every 15 seconds for 560 blocks, counted on FLOP's node. Every transaction of a wallet raises its nonce, and FLOP's SDK signs an open so that it is valid for at most 512 blocks, so after that the open can never land. Then that miner is left out for the run and the run goes on. It counts among the attempts that sent nothing, and four of those in a row still end the run. If the nonce moves, the open landed after all, and the run goes by what the chain then shows: a channel is watched as below, and an open the chain rejected counts as a failed session that cost its fee.
+- Auto-session: a channel that is still open when FLOP's CLI ends no longer stops the run at once. FLOPScan is asked about it every 45 seconds, for the channel's 1200 blocks and 300 more, since a miner can settle after the lifetime for as long as nobody has timed the channel out. When it shows as settled, the session counts and the run goes on. When it was timed out and the escrow is back, with fees of no more than 0.25 FLOP and less than half the escrow, that miner is left out and the run goes on, as after any failed session whose escrow came back. If it is still open at the end of the watch, the run stops as before. The same watch runs when the escrow is out of the wallet and FLOPScan can't show the channel. Nothing else is opened during a watch.
+- Auto-session: `--max-flop` is the most one session locks, as its description always said. The share a session locks is taken of the whole balance and then capped. Up to 0.4.10 the share was taken of the capped amount.
+- Auto-session: after a settled session, 15 minutes without a ready miner end the run only when little is left: less than 1 FLOP to lock, or ready miners that ask more than the balance covers. With more than that it keeps looking until its time is up. Up to 0.4.10 it ended after those 15 minutes whatever was left.
+- Faucet helper: everything it prints also goes to `claim.log` beside `auto.log`, each line with the date. A PowerShell transcript of a night's loop held none of its lines.
+- The plan's `Limits` line and the README describe the watches.
+
+**Fixed**
+
+- Auto-session: the message about a channel that is still open printed `${LIFETIME}` where the number of blocks belongs.
+- Auto-session: with no miner ready, the plan gave the least a first session could lock as its escrow. It now gives the share a run would lock, marked `about`.
+- Auto-session: `auto.log` took its dates from UTC and its times from this PC's clock, so a night east of Greenwich was logged under the day before. Both are local now.
+
+**Tested**
+
+- Against the stand-ins: an open that never lands, once and four times in a row; one that lands two minutes after the CLI gave up, with its channel then timed out and refunded; one that lands late and is rejected by the chain; FLOP's node unreadable for a whole watch; a channel its miner settles 20 minutes after the CLI gave up; one timed out instead; one that stays open, with blocks of one and of two seconds. And `--max-flop` with a balance of several times that, the plan with no miner ready, and a run that keeps looking with FLOP left.
+
+**Not yet run live**
+
+- All of it. In particular, the 512 blocks are read from FLOP's SDK 0.16.1 and the polkadot library it signs with, for a chain whose nominal block time is one second; they have not been measured on the network.
+
 ## 0.4.10 (11 Dec 2026)
 
 On the evening of 11 Dec runs found no miner for hours, one of them on a 10 Mbit line for six. The network was settling badly: a block took 2 to 3 seconds, about half of the sessions old enough to have run out had settled and a third had timed out, and of the 33 busiest miners none had settled 9 in 10 of its recent sessions. FLOP's offer feed held 37,000 offers and answered `503` for minutes at a time. And the wallet's credit for a session was still the session's escrow, while the faucet now refills a wallet with twice what its sessions spent.

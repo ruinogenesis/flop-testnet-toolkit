@@ -1085,9 +1085,28 @@ const runSession = (pick, amount, prompt) => launch(sessionArgs(pick, amount, pr
 // ---------- the watcher ----------
 
 const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB", { hour12: false });
+// The date on this PC's clock, as 2026-12-12: the log's times are local, so its dates are too.
+export const localDay = (ms) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 const x = (level) => `${level < 10 ? level.toFixed(1) : Math.round(level)}x`;
 const flop = (n) => `${n.toFixed(2)} FLOP`;
-const IDLE_MS = 15 * 60_000; // after a settled session, how long to go on looking for a miner that fits what is left
+const IDLE_MS = 15 * 60_000; // after a settled session, how long to go on looking for a miner when little is left to lock
+const IDLE_BELOW = 1; // FLOP: with this much or more still to lock, a run keeps looking until its time is up
+// How many blocks after an open that FLOP's CLI could not vouch for the open
+// can still land. FLOP's SDK signs it the usual way of the polkadot library:
+// valid for five minutes of blocks at the chain's nominal block time and five
+// more, rounded up to a power of two, which is 512 blocks at one block a
+// second. Once the head is that far on and the wallet's nonce has not moved,
+// the open can never land. The 48 blocks on top allow for a node that lags.
+export const OPEN_DEAD = 560;
+// How long a channel that FLOP's CLI left open is watched: its lifetime, and
+// 300 blocks more. A miner can still settle after the lifetime, for as long
+// as nobody has timed the channel out: one has been seen to, a few hundred
+// blocks after it.
+export const WATCH_BLOCKS = LIFETIME + 300;
+const WATCH_EVERY = 45_000; // how often FLOPScan is asked about a channel that is watched
 const POOR_MS = 15 * 60_000; // how long a miner found without a good record is left out of searches
 const FULL_MS = 5 * 60_000; // how long a miner whose capacity was found fully booked is left out
 const MAX_REFUSALS = 3; // opens the chain may refuse for a miner's capacity in one run before it stops
@@ -1205,18 +1224,26 @@ export async function watch(cfg, deps) {
   // one, or when the rest would be too little for another session. FLOP's faucet refills a wallet by what its sessions spent, so FLOP a
   // run leaves in the wallet is a smaller refill, and the escrow is paid out
   // whole whatever the session did. Never less than the miner's minimum.
-  const lockOf = (pick, affordable) => {
+  //
+  // `pool` is what the balance could lock with no --max-flop, and the share is
+  // taken of that; `affordable` is the same capped at --max-flop, and no
+  // session locks more. Up to 0.4.10 the share was taken of the capped amount,
+  // so a run with --max-flop 5 spread 5 FLOP over all its sessions, whatever the balance.
+  const lockOf = (pick, affordable, pool = affordable) => {
     const least = sizeOf(pick).lock;
     const wish = state.done.length > 0 ? least : Math.max(least, state.wish);
     if (!spread) return affordable >= wish ? wish : Math.max(least, Math.floor(Math.min(affordable, wish) * 100) / 100);
     const left = sessionsLeft(pick);
-    const share = left <= 1 ? affordable : affordable / left;
+    const share = left <= 1 ? pool : pool / left;
     const lock = Math.max(least, Math.floor(Math.min(affordable, Math.max(wish, share)) * 100) / 100);
     // What would be left has to cover another session, or it is locked now as well:
     // the lowest minimum on offer, and a little for that session's fee.
     const another = Math.max(cfg.minFlop, Math.min(least, state.cheapestAsk ?? least)) + 0.05;
-    return affordable - lock < another ? Math.max(lock, Math.floor(affordable * 100) / 100) : lock;
+    return pool - lock < another ? Math.max(lock, Math.floor(affordable * 100) / 100) : lock;
   };
+  // What could be locked at this fee level if --max-flop were not set.
+  const uncapped = { ...cfg, maxFlop: Infinity };
+  const poolAt = (level, lag = lagNow()) => escrowFor(state.account.free, level, lag, uncapped);
 
   // The full search for miners, then FLOP's own offer check on the best ones.
   const lagNow = () => state.realLag ?? state.lag ?? 20;
@@ -1370,21 +1397,28 @@ export async function watch(cfg, deps) {
     return `a task about ${p.whole ? "" : "part of "}${p.document}, about ${p.tokens} tokens to read${p.wait > cfg.settleBlocks ? ` (its work can settle about ${p.wait} blocks after the open; this miner's record leaves room for that)` : ""}`;
   };
 
-  // What FLOPScan shows for the channel an attempt opened. It is found by its
-  // ID when the CLI printed one, else as this wallet's newest channel with
-  // this miner since the attempt began. Null if there is none, undefined if
-  // FLOPScan doesn't answer. With `settled`, it looks again while FLOPScan
-  // still shows the channel as open.
-  const lookUp = async (pick, startedAt, channel, settled = false) => {
+  // What FLOPScan shows for the channel an attempt opened, in one look. It is
+  // found by its ID when the CLI printed one, else as this wallet's newest
+  // channel with this miner since the attempt began. Null if there is none.
+  // It throws if FLOPScan doesn't answer.
+  const channelOf = async (pick, startedAt, channel, tries = 2) => {
     const id = HASH.test(String(channel ?? "")) ? String(channel).toLowerCase() : null;
+    const body = await getJson(`${FLOPSCAN}/api/compute-channels?agent=${cfg.address}&limit=20`, { tries });
+    const mine = (Array.isArray(body?.data) ? body.data : [])
+      .filter((c) => HASH.test(String(c?.channelId)) && c.agent === cfg.address && c.miner === pick.miner)
+      .filter((c) => (id ? String(c.channelId).toLowerCase() === id : Number(c.openedAt) >= startedAt - 600_000)) // this PC's clock may be minutes off
+      .sort((a, b) => Number(b.openedAt) - Number(a.openedAt))[0];
+    if (!mine) return null;
+    const openedBlock = Number(mine.openedBlock);
+    return { channelId: String(mine.channelId).toLowerCase(), status: clean(mine.status, 20) || "unknown", escrow: Number(units(mine.escrow)) / 1e18, gn: Number(units(mine.aggregateGn)), openedBlock: Number.isInteger(openedBlock) && openedBlock > 0 ? openedBlock : null };
+  };
+  // The same, asked up to three times: null if there is no such channel,
+  // undefined if FLOPScan doesn't answer. With `settled`, it looks again
+  // while FLOPScan still shows the channel as open.
+  const lookUp = async (pick, startedAt, channel, settled = false) => {
     for (let i = 0; i < 3; i += 1) {
       try {
-        const body = await getJson(`${FLOPSCAN}/api/compute-channels?agent=${cfg.address}&limit=20`, { tries: 2 });
-        const mine = (Array.isArray(body?.data) ? body.data : [])
-          .filter((c) => HASH.test(String(c?.channelId)) && c.agent === cfg.address && c.miner === pick.miner)
-          .filter((c) => (id ? String(c.channelId).toLowerCase() === id : Number(c.openedAt) >= startedAt - 600_000)) // this PC's clock may be minutes off
-          .sort((a, b) => Number(b.openedAt) - Number(a.openedAt))[0];
-        const found = mine && { channelId: String(mine.channelId).toLowerCase(), status: clean(mine.status, 20) || "unknown", escrow: Number(units(mine.escrow)) / 1e18, gn: Number(units(mine.aggregateGn)) };
+        const found = await channelOf(pick, startedAt, channel);
         if (found && (i === 2 || !settled || found.status === "settled")) return found;
         if (i === 2) return null;
       } catch {
@@ -1393,6 +1427,64 @@ export async function watch(cfg, deps) {
       await sleep(5000); // FLOPScan is a few seconds behind the chain
     }
     return undefined;
+  };
+
+  // ---- watching the chain after FLOP's CLI ended without a clear result ----
+  // Up to 0.4.10 a run stopped there and then. On the night of 12 Dec that
+  // ended three runs in a row: twice over an open that never landed, with
+  // nothing spent, and once over a session its miner settled later the same hour.
+  const stillOpen = (seen) => Boolean(seen) && /^(open|pending)/i.test(seen.status);
+  const minutesOf = (blocks) => Math.max(1, Math.ceil((blocks * state.blockSeconds) / 60));
+
+  // An open whose outcome the CLI could not tell, with nothing of it on the
+  // chain so far. Every transaction a wallet sends raises its nonce, so the
+  // nonce shows whether the open lands after all, and it can only land for
+  // OPEN_DEAD blocks. Resolves to { landed, account }: landed is true, false,
+  // or null when FLOP's node could not be read for so long that neither is known.
+  const openWatch = async (before) => {
+    await refreshHead().catch(() => {});
+    const until = headNow() + OPEN_DEAD;
+    const giveUp = now() + OPEN_DEAD * Math.max(1, state.blockSeconds) * 3000;
+    let said = now();
+    for (;;) {
+      await sleep(15_000);
+      const fresh = await refreshHead().then(() => true, () => false);
+      const account = await readAccount(node, cfg.address).catch(() => null);
+      if (account && account.nonce !== before.nonce) return { landed: true, account };
+      if (account && fresh && state.head >= until) return { landed: false, account };
+      if (now() > giveUp) return { landed: null, account };
+      if (now() - said >= cfg.beatMs) {
+        said = now();
+        log(fresh ? `Nothing from this wallet on the chain yet. The open can still land for about ${minutesOf(Math.max(0, until - state.head))} more minutes.` : "FLOP's node is not answering right now. Still watching.");
+      }
+    }
+  };
+
+  // A channel the CLI left open, or one FLOPScan can't show while its escrow
+  // is out of the wallet. FLOPScan is asked every WATCH_EVERY until it shows
+  // the channel settled or closed, or until WATCH_BLOCKS after the open.
+  // Resolves to what FLOPScan showed last (null: no such channel, undefined:
+  // no answer) and the balance as last read.
+  const channelWatch = async (pick, startedAt, channel, first, fromHead) => {
+    const giveUp = startedAt + WATCH_BLOCKS * Math.max(1, state.blockSeconds) * 3000;
+    let seen = first;
+    let account = null;
+    let said = now();
+    for (;;) {
+      await sleep(WATCH_EVERY);
+      const fresh = await refreshHead().then(() => true, () => false);
+      seen = await channelOf(pick, startedAt, channel, 1).catch(() => undefined);
+      account = (await readAccount(node, cfg.address).catch(() => null)) ?? account;
+      if (seen && !stillOpen(seen)) break;
+      const from = seen?.openedBlock ?? first?.openedBlock ?? fromHead;
+      if ((fresh && state.head >= from + WATCH_BLOCKS) || now() > giveUp) break;
+      if (now() - said >= cfg.beatMs) {
+        said = now();
+        const gone = Math.max(0, state.head - from);
+        log(seen ? `The channel is still open, about ${gone} blocks after its open${gone < LIFETIME ? `: its ${LIFETIME} blocks last about ${minutesOf(LIFETIME - gone)} more minutes` : ""}. Still watching.` : "FLOPScan is not showing the channel right now. Still watching.");
+      }
+    }
+    return { seen, account };
   };
 
   // ---- start-up ----
@@ -1454,8 +1546,11 @@ export async function watch(cfg, deps) {
   ];
   // The miner the first session would go to, and what it would lock there.
   const could = lowNow ? plannedNow : planned;
-  const firstPick = ready.find((p) => lockOf(p, could) <= could) ?? ready[0] ?? null;
-  const lock = firstPick ? lockOf(firstPick, could) : least;
+  const planPool = Math.max(could, escrowFor(state.account.free, lowNow ? levelNow : Math.max(0, targetNow), lag, uncapped)); // the same with no --max-flop
+  const firstPick = ready.find((p) => lockOf(p, could, planPool) <= could) ?? ready[0] ?? null;
+  const planLeft = sessionsLeft(firstPick);
+  // With no miner ready yet, the first lock is still the share, of whichever miner comes first.
+  const lock = firstPick ? lockOf(firstPick, could, planPool) : spread ? Math.max(least, Math.floor(Math.min(could, planLeft <= 1 ? planPool : planPool / planLeft) * 100) / 100) : least;
   const firstPrompt = firstPick ? promptOf(firstPick, lock) : null;
   // About how many sessions the balance covers at the ready miners' minimums.
   const usual = ready.length ? Math.min(...ready.map((p) => sizeOf(p).usual)) : lockFor(asks, cfg.minFlop);
@@ -1465,11 +1560,10 @@ export async function watch(cfg, deps) {
   const paces = ready.map((p) => p.record.median).filter((n) => n > 0).sort((a, b) => a - b);
   const pace = (paces.length ? paces[Math.floor(paces.length / 2)] : 300) + 90;
   const inTime = Math.max(0, Math.floor((cfg.deadline - now()) / 1000 / pace));
-  const planLeft = sessionsLeft(firstPick);
   const escrowLines = spread
     ? [
-        `Escrow        ${flop(lock)} for the first session: ${planLeft > 1 ? `the ${flop(could)} that can be locked now, spread over the ${planLeft} sessions the time allows` : "all that can be locked now, as the time allows one session"} (paid out when the session settles)`,
-        `              Later sessions lock their share of what is left then, never less than the miner's minimum${cfg.maxFlop < 1000 ? ` and never more than ${flop(cfg.maxFlop)}` : ""}. The last one locks the rest.`,
+        `Escrow        ${firstPick ? "" : "about "}${flop(lock)} for the first session: ${planLeft > 1 ? `the ${flop(planPool)} that can be locked now, spread over the ${planLeft} sessions the time allows` : "all that can be locked now, as the time allows one session"} (paid out when the session settles)`,
+        `              Later sessions lock their share of what is left then, never less than the miner's minimum${cfg.maxFlop < 1000 ? ` and never more than ${flop(cfg.maxFlop)} (--max-flop)` : ""}. The last one locks the rest.`,
         "              The faucet refills a wallet with twice what its sessions spent, so the run spends the balance. --spend least locks only each miner's minimum.",
         ...(most > 1 ? [`Sessions      up to ${most}, one after another, each with a different miner where it can; at about ${lasting(pace)} each the time given covers about ${inTime}`] : []),
       ]
@@ -1520,7 +1614,7 @@ export async function watch(cfg, deps) {
   if (cfg.capped) plan.push(`Note          --max-level is treated as ${CLI_CEILING}: FLOP's CLI refuses to open above that.`);
   if (cfg.documentUnused) plan.push("Note          --document only applies with --prompt-file. This session asks a short question.");
   else if (!cfg.source?.text) plan.push("Note          No --prompt-file, so each session asks one short question. A session does far more verified compute when the model reads a long text of yours.");
-  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. It stops after a failed attempt that leaves FLOP locked or its outcome unclear. One that costs only fees leaves that miner out and the run goes on: up to ${MAX_REFUSALS} opens the chain refuses for a full miner, and up to ${MAX_FAILURES} failed sessions whose escrow came back.`, "");
+  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. When FLOP's CLI ends without a clear result, the chain is watched: the run goes on once the session has settled, the escrow is back or the open can no longer land, and stops if FLOP is still locked after that. A failure that costs only fees leaves that miner out and the run goes on: up to ${MAX_REFUSALS} opens the chain refuses for a full miner, and up to ${MAX_FAILURES} failed sessions whose escrow came back.`, "");
   for (const line of plan) log(line, { plain: true });
 
   if (cfg.dryRun) {
@@ -1574,12 +1668,13 @@ export async function watch(cfg, deps) {
       // one this run hasn't opened with, in the order the search ranked them.
       const asked = (p) => (cfg.prefer.includes(p.miner) ? 1 : 0);
       const used = (p) => (state.used.has(p.miner) ? 1 : 0);
-      const fits = readyNow.filter((p) => lockOf(p, verdict.amount) <= verdict.amount).sort((a, b) => asked(b) - asked(a) || used(a) - used(b));
+      const pool = Math.max(verdict.amount, poolAt(level)); // what could be locked with no --max-flop: a session's share is taken of this
+      const fits = readyNow.filter((p) => lockOf(p, verdict.amount, pool) <= verdict.amount).sort((a, b) => asked(b) - asked(a) || used(a) - used(b));
       let pick = null;
       for (const candidate of fits.slice(0, 2)) {
         // One more look at the offer and at the miner's capacity, side by side: neither may be there any more.
         const [offered, room] = await Promise.all([
-          stillOffered(candidate, lockOf(candidate, verdict.amount)),
+          stillOffered(candidate, lockOf(candidate, verdict.amount, pool)),
           deps.capacity ? Promise.race([deps.capacity(candidate.miner).catch(() => null), sleep(6000).then(() => null)]) : null,
         ]);
         if (offered === false) {
@@ -1597,7 +1692,7 @@ export async function watch(cfg, deps) {
       }
       if (pick) {
         state.waitingSince = null;
-        const outcome = await attempt(pick, lockOf(pick, verdict.amount), level);
+        const outcome = await attempt(pick, lockOf(pick, verdict.amount, pool), level);
         if (outcome.status === "settled") {
           state.done.push(outcome);
           state.used.add(pick.miner);
@@ -1627,14 +1722,18 @@ export async function watch(cfg, deps) {
           log(`Fee level ${x(level)} is low enough, but no miner is confirmed ready right now. Still looking.`);
         }
         if (tick - state.picksAt > 75_000) background("searching", () => refreshPicks(true));
-        state.waitingSince ??= tick;
+        // The wait is only counted when the balance is what stands in the way: miners are
+        // ready but ask more than is left, or less than IDLE_BELOW could still be locked.
+        // With more than that, no miner being ready is the network's doing and may pass.
+        if (readyNow.length || verdict.amount < IDLE_BELOW) state.waitingSince ??= tick;
+        else state.waitingSince = null;
       }
     } else if (/balance/.test(verdict.why)) {
       state.waitingSince ??= tick; // the ready miners ask more than the balance covers
     } else {
       state.waitingSince = null; // waiting for the fee level, which the deadline bounds
     }
-    // Once a session has settled, the rest of the balance isn't worth hours of waiting for a miner that fits it.
+    // Once a session has settled, a small rest of the balance isn't worth hours of waiting for a miner that fits it.
     if (state.done.length && state.waitingSince !== null && tick - state.waitingSince > IDLE_MS) {
       return finished(`no miner that the balance left covers has been ready for ${IDLE_MS / 60_000} minutes`);
     }
@@ -1709,6 +1808,7 @@ export async function watch(cfg, deps) {
     // Read alongside the start, not before it: every second before the open lands costs about 3%.
     const fresh = readAccount(node, cfg.address).catch(() => state.account);
     const startedAt = now();
+    const fromHead = headNow(); // about where the chain is as the attempt starts
     const asking = promptOf(pick, amount);
     const session = deps.runSession(pick, amount, asking.prompt);
     log(`SESSION STARTING at fee level ${x(level)}: ${flop(amount)} to ${pick.name} (${pick.slug}), with ${promptNote(asking)}.${most > 1 ? ` Session ${state.done.length + 1} of up to ${most}.` : ""}`);
@@ -1751,7 +1851,7 @@ export async function watch(cfg, deps) {
         if (after.nonce !== before.nonce || i >= 2) break;
       } catch {}
     }
-    const spent = before.free - after.free;
+    let spent = before.free - after.free;
 
     if (result?.cooperative === true && Number(result.verified_turns) >= 1) {
       const fee = spent - amount;
@@ -1790,7 +1890,58 @@ export async function watch(cfg, deps) {
       return { done: false };
     }
     // No clear result from the CLI. FLOPScan shows what became of the channel, if one was opened.
-    const seen = await lookUp(pick, startedAt, result?.channel);
+    let seen = await lookUp(pick, startedAt, result?.channel);
+    let cleared = false; // whether the chain has since shown what the CLI could not tell
+    const recovered = result?.diagnostics?.recovery?.outcome === "confirmed";
+
+    // The CLI could not tell whether its open landed, and nothing of it is on the chain so
+    // far: no channel, and the wallet's nonce and balance as they were. The wallet is
+    // watched until the open lands or no longer can. One that never lands was never sent
+    // as far as the chain goes, so the run leaves that miner out and goes on.
+    if (result?.ok === false && unclear && !ownFunds && read && !seen && after.nonce === before.nonce && Math.abs(spent) < 1e-6) {
+      log(`FLOP's CLI could not tell whether its open landed (${code || "no code"}: ${message || "no message"}).`);
+      log(`Nothing of it is on the chain so far: no channel, and the balance is unchanged at ${flop(after.free)}. Watching this wallet for up to about ${minutesOf(OPEN_DEAD)} minutes: ${OPEN_DEAD} blocks from now the open can no longer land. Nothing else is opened meanwhile.`);
+      const watched = await openWatch(before);
+      if (watched.landed === false) {
+        state.cooling.set(pick.miner, Infinity);
+        state.poor.set(pick.miner, Infinity);
+        log(`The open never landed: ${OPEN_DEAD} blocks have passed and this wallet has sent nothing since. Nothing was spent and nothing is locked. Balance now ${flop(watched.account.free)}.`);
+        if (state.attempts >= cfg.maxAttempts) {
+          log(`Stopping after ${state.attempts} attempts in a row that sent nothing.${state.done.length ? " Nothing more was spent." : " Nothing was spent."}`);
+          return { done: true, status: "stopped", reason: "attempts" };
+        }
+        log(`${pick.name} is left out for the rest of this run. Looking at the next miner.`);
+        return { done: false };
+      }
+      if (watched.landed) {
+        after = watched.account;
+        spent = before.free - after.free;
+        log(`The open landed after all. Balance now ${flop(after.free)}.`);
+        await sleep(6000); // FLOPScan is a few seconds behind the chain
+        seen = await lookUp(pick, startedAt, result?.channel);
+        cleared = seen !== undefined; // FLOPScan has answered about a transaction that is on the chain
+      } else {
+        log("FLOP's node could not be read for too long, so it is not known whether the open landed.");
+      }
+    }
+
+    // A channel is open and FLOP's CLI is no longer there to see it settled, or the escrow
+    // is out of the wallet and FLOPScan can't show the channel. The miner may still settle:
+    // the channel is watched until it has, or until its time is up.
+    if ((stillOpen(seen) || (!seen && spent > amount * 0.9)) && !(recovered && spent < amount / 2)) {
+      log(`FLOP's CLI ended before this session's outcome was known (${code || "no code"}: ${message || `exit ${run.code}`}).`);
+      log(`${seen ? `FLOPScan shows channel ${seen.channelId} as ${seen.status}` : "FLOPScan can't show the channel right now"}. ${spent > amount * 0.9 ? `The escrow of ${flop(amount)} is locked in it, not lost: the miner can still settle the session, and the escrow comes back if the channel is timed out.` : "The escrow is back in the wallet."}`);
+      log(`Watching the channel for up to about ${minutesOf(WATCH_BLOCKS)} minutes from its open (its ${LIFETIME} blocks, and ${WATCH_BLOCKS - LIFETIME} more). Nothing else is opened meanwhile.`);
+      const watched = await channelWatch(pick, startedAt, result?.channel, seen, fromHead);
+      seen = watched.seen;
+      if (watched.account) {
+        after = watched.account;
+        spent = before.free - after.free;
+        read = true;
+      }
+      if (seen && !stillOpen(seen)) cleared = true;
+    }
+
     // The chain refused the open because the miner's capacity filled up before it landed. Then no
     // channel exists, nothing is locked and only the open fee was paid: that is a cost, but a small,
     // known one, so the run goes on with other miners, up to MAX_REFUSALS times.
@@ -1815,18 +1966,18 @@ export async function watch(cfg, deps) {
     // or its endpoint, and the run goes on without it, up to MAX_FAILURES times. It stops as before
     // when the escrow is not back, when the outcome is in any doubt, when the fees were high, or
     // when the wallet's own funds were the reason.
-    const recovered = result?.diagnostics?.recovery?.outcome === "confirmed";
     // FLOPScan can be a few blocks behind, so the CLI's own confirmed refund counts as much as its "open".
     const live = Boolean(seen) && /^(open|settl|pending)/i.test(seen.status); // still open, or paid out
-    const closed = result?.channel || seen ? recovered || (Boolean(seen) && !live) : true; // a channel that existed has to be shown closed
-    if (result?.ok === false && read && after.nonce !== before.nonce && !unclear && !ownFunds && closed && spent > -1e-6 && spent < Math.min(FAIL_COST, amount / 2)) {
+    // A channel that existed has to be shown closed. After a watch, FLOPScan saying there is no such channel counts too: the open landed and the chain rejected it.
+    const closed = seen ? recovered || !live : cleared && seen === null ? true : result?.channel ? recovered : true;
+    if (result?.ok === false && read && after.nonce !== before.nonce && (!unclear || cleared) && !ownFunds && closed && spent > -1e-6 && spent < Math.min(FAIL_COST, amount / 2)) {
       state.failures += 1;
       state.attempts -= 1; // counted on its own, not among the attempts that sent nothing
       state.cooling.set(pick.miner, Infinity);
       state.poor.set(pick.miner, Infinity);
       log(`The session with ${pick.name} failed (${code || "no code"}: ${message || "no message"}).`);
       if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}.`);
-      log(`Nothing is locked: ${result.channel || seen ? `the escrow of ${flop(amount)} is back in the wallet` : "no channel was opened"}. It cost ${flop(Math.max(0, spent))} in fees. Balance now ${flop(after.free)}.`);
+      log(`Nothing is locked: ${seen || (result.channel && !cleared) ? `the escrow of ${flop(amount)} is back in the wallet` : "no channel was opened"}. It cost ${flop(Math.max(0, spent))} in fees. Balance now ${flop(after.free)}.`);
       // The text of this session was sized to settle later than the least. Whatever made it
       // fail, the rest of the run takes no chance on that: its sessions carry the shorter text.
       if ((result.channel || seen) && state.patient && asking.wait > cfg.settleBlocks) {
@@ -1849,7 +2000,7 @@ export async function watch(cfg, deps) {
     }
     log(`The session did NOT settle (${code || "no code"}: ${message || `the CLI ended without a result, exit ${run.code}`}).`);
     const locked = spent > amount * 0.9; // the escrow hasn't come back
-    if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}${seen.status === "open" ? ": the escrow stays locked until the miner settles it or the channel's ${LIFETIME} blocks pass" : ""}.`);
+    if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}${stillOpen(seen) ? `: the escrow stays locked until the miner settles it or the channel, which lasts ${LIFETIME} blocks, is timed out` : ""}.`);
     else if (seen === null) log("FLOPScan shows no channel opened by this wallet with this miner since the attempt began.");
     else log("FLOPScan did not answer, so the channel could not be looked up.");
     if (locked) {
@@ -1974,7 +2125,7 @@ async function main() {
     const text = plain ? line : `[${clock(Date.now())}] ${line}`;
     console.log(text);
     try {
-      appendFileSync(logFile, `${plain ? "" : `${new Date().toISOString().slice(0, 10)} `}${text}\n`);
+      appendFileSync(logFile, `${plain ? "" : `${localDay(Date.now())} `}${text}\n`);
     } catch {}
   };
 
