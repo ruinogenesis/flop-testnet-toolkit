@@ -26,6 +26,7 @@ import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
 import { chain, localDay, readAccount } from "./auto.mjs";
+import { takeLock } from "./lock.mjs";
 
 const launcher = fileURLToPath(new URL("./flop.mjs", import.meta.url));
 // The pauses between attempts, in seconds. A wait the faucet names is always
@@ -372,6 +373,13 @@ export function logTo(file, print = console.log, now = Date.now) {
 async function main() {
   const minutes = option("--minutes", 360, 1, 720);
   const nonce = nonceOption(); // undefined: the CLI picks a fresh nonce and checks the faucet is open first
+  // One command at a time (see lock.mjs).
+  const lock = takeLock("faucet:claim", { log: (line) => console.log(line) });
+  if (lock.held) {
+    console.error(lock.message);
+    process.exit(1);
+  }
+  process.on("exit", lock.release);
   const state = { tries: 0, lastSent: nonce, tally: newTally() };
   const log = logTo(fileURLToPath(new URL("../claim.log", import.meta.url)));
   process.on("SIGINT", () => {

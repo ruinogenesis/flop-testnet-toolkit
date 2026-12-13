@@ -31,6 +31,7 @@
 //                  --prompt-file book.txt   have the model read part of a text file of yours
 //                  --document 9000   with --prompt-file: the most tokens of it to send (at most 9000)
 //                  --max-level 50    never open above this fee level (FLOP's CLI refuses above 50)
+//                  --open-at 50      open at this fee level or lower from the start, above 30 only when it isn't climbing (30 to 50, 30 unless set)
 //                  --spend least     lock only each miner's minimum (the default, --spend all, spreads the balance over the run's sessions)
 //                  --max-flop 2      never lock more than this in a session; miners whose minimum is above it are left out
 //                  --min-flop 1      never lock less than this in a session
@@ -50,12 +51,14 @@ import {
   DIRECTORY, ENDPOINT, FEE_KEY, FLOPSCAN, HASH, OFFERS, REPLY_TOKENS, RPC, SS58,
   blake2b, checkProof, clean, decodeFixedU128, getJson, hex, infoProof, plainName, sessionKey, shortPrompt, ss58PublicKey, unhex, units,
 } from "./scout.mjs";
+import { takeLock, writeResult } from "./lock.mjs";
 
 // ---------- what the chain charges (measured on Testnet runtime 1014049, 7 Dec 2026) ----------
 
 export const OPEN_FEE = 0.01214; // FLOP to open with a signed offer, per 1x of fee level
 export const REFUND_FEE = 0.01403; // FLOP for the refund after a failed session, per 1x
 export const CLI_CEILING = 50; // FLOP's CLI refuses to open above this fee level, from runtime 1014049 on
+export const OPEN_AT = 30; // a fee level at or below which a run opens straight away; --open-at raises it, up to 50
 const RISE = 1.033; // the fee level can grow by at most this factor each second
 const SETTLE_LAG = 8; // seconds a dip usually lasts before the climb starts
 
@@ -244,13 +247,20 @@ export function promptFor(room, source, choose = randomInt) {
 // percent of recent readings: deeper dips are rare and gain little, because
 // the delay before the open lands matters more than the depth of the dip.
 // Near the deadline it relaxes, up to cfg.maxLevel in the last minutes.
+// cfg.good (--open-at, 30 unless set) or lower always counts as low enough.
 export function targetLevel(levels, secondsLeft, cfg) {
-  if (levels.length < 30) return cfg.good; // too little history to judge
+  if (levels.length < 30) return Math.min(cfg.maxLevel, cfg.good); // too little history to judge
   const sorted = [...levels].sort((a, b) => a - b);
-  const share = Math.min(1, Math.max(cfg.share, (cfg.patienceMin * 60) / Math.max(1, secondsLeft)));
+  const share = shareFor(secondsLeft, cfg);
   const pick = sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
   return Math.min(cfg.maxLevel, Math.max(cfg.good, pick));
 }
+// The share of recent readings that counts as a dip with `secondsLeft` to go:
+// cfg.share, or cfg.patienceMin minutes as a share of the time left where that
+// is more, up to all of them.
+export const shareFor = (secondsLeft, cfg) => Math.min(1, Math.max(cfg.share, (cfg.patienceMin * 60) / Math.max(1, secondsLeft)));
+// The same in words, for the plan.
+export const shareText = (share) => (Math.round(share * 100) >= 100 ? "any of the recent readings" : `the lowest ${Math.max(1, Math.round(share * 100))}% of recent readings`);
 
 // The fee level the open could land at, at worst, `lag` seconds after starting.
 export const worstLevel = (level, lag) => level * RISE ** Math.max(25, lag + 15);
@@ -281,6 +291,20 @@ export const firstWish = (choose = randomInt) => (FIRST_LEAST * 100 + choose(13)
 
 // The highest fee level at which `escrow` FLOP can be locked with the worst-case fee still kept back.
 export const levelFor = (balance, escrow, lag, cfg) => (balance - cfg.keep - escrow) / (OPEN_FEE * worstLevel(1, lag));
+// The typical fee level of `levels`: the middle reading, as the run prints it.
+export const typicalLevel = (levels) => [...levels].sort((a, b) => a - b)[Math.floor(levels.length / 2)];
+// The fee level by which a balance is judged spent: the typical one of `levels`,
+// the run's readings of the last 3 hours, or 1x with too little history to judge.
+// Never above `most`, cfg.maxLevel: no open goes above that, so a typical level
+// over it would judge the balance at a level no session can open at.
+export const spentLevel = (levels = [], most = Infinity) => (levels.length < 30 ? 1 : Math.min(typicalLevel(levels), most));
+// Whether `balance` is spent: it can't lock `least` at that level, with the
+// worst-case fee there and cfg.keep kept back, whatever --max-flop says. The
+// all-day command claims from the faucet only then. Judged at 1x, a run at
+// high fee levels that left about 1 FLOP would say it was not spent, and the
+// next one would wait out its hours with a balance too small to open. Judged
+// at the lowest level, one short dip in the last 3 hours would do the same.
+export const spentOut = (balance, least, lag, cfg, levels = []) => escrowFor(balance, spentLevel(levels, cfg.maxLevel), lag, { ...cfg, maxFlop: Infinity }) < least;
 
 // `need` is the smallest escrow a ready miner accepts. Miners set it to cover
 // their own settlement fee, so it rises with the fee level. The open goes at
@@ -293,7 +317,10 @@ export function decide({ level, previous, levels, secondsLeft, balance, lag, cfg
   const dip = targetLevel(levels, secondsLeft, cfg);
   const target = Math.min(dip, levelFor(balance, least, lag, cfg));
   if (level > target) return { go: false, target, why: level > dip ? "above the target" : "the balance is too small at this fee level" };
-  if (previous !== null && level > previous && level > cfg.good) return { go: false, target, why: "already climbing" };
+  // A climbing level is taken only at OPEN_AT (30x) or lower. Above that, with
+  // --open-at too, an open started on a climb can land far higher, and above
+  // 50x FLOP's CLI refuses it.
+  if (previous !== null && level > previous && level > Math.min(cfg.good, OPEN_AT)) return { go: false, target, why: "already climbing" };
   const amount = escrowFor(balance, level, lag, cfg);
   if (amount < least) return { go: false, target, why: "the balance is too small at this fee level" };
   return { go: true, target, amount };
@@ -1094,6 +1121,7 @@ const x = (level) => `${level < 10 ? level.toFixed(1) : Math.round(level)}x`;
 const flop = (n) => `${n.toFixed(2)} FLOP`;
 const IDLE_MS = 15 * 60_000; // after a settled session, how long to go on looking for a miner when little is left to lock
 const IDLE_BELOW = 1; // FLOP: with this much or more still to lock, a run keeps looking until its time is up
+const SPENT_EVERY = 5 * 60_000; // how often a run started by the all-day command looks, while it waits, whether the balance is spent
 // How many blocks after an open that FLOP's CLI could not vouch for the open
 // can still land. FLOP's SDK signs it the usual way of the polkadot library:
 // valid for five minutes of blocks at the chain's nominal block time and five
@@ -1111,7 +1139,14 @@ const POOR_MS = 15 * 60_000; // how long a miner found without a good record is 
 const FULL_MS = 5 * 60_000; // how long a miner whose capacity was found fully booked is left out
 const MAX_REFUSALS = 3; // opens the chain may refuse for a miner's capacity in one run before it stops
 const MAX_FAILURES = 3; // sessions that may fail in one run, with the escrow back in the wallet, before it stops
-export const FAIL_COST = 0.25; // FLOP: the most such a failure may have cost in fees for the run to go on
+export const FAIL_COST = 0.25; // FLOP: such a failure may always cost this much in fees for the run to go on (see failLimit)
+export const FAIL_SHARE = 0.1; // such failures may cost at most this share of the balance a run started with, in all, for it to go on
+// The most a session that failed with its escrow back may have cost for the run
+// to go on: its open and its refund at `level`, the highest fee level the run
+// knows for it, and half as much again. Never less than FAIL_COST, the fixed
+// limit up to 0.4.11, set when fees were near 1x: above about 10x no refunded
+// failure could pass that one.
+export const failLimit = (level) => Math.max(FAIL_COST, (OPEN_FEE + REFUND_FEE) * level * 1.5);
 const START_WAITS = [5, 10, 20, 30, 45]; // seconds between tries of a start-up read that failed
 const FEED_MS = 180_000; // how long FLOP's whole offer feed is used again before it is read afresh
 // A duration for the plan: seconds when short, else minutes.
@@ -1144,6 +1179,7 @@ export async function watch(cfg, deps) {
     cooling: new Map(), // miner -> time it may be tried again
     attempts: 0,
     lastBeat: 0,
+    spentAt: 0, // when a run started by the all-day command last looked whether the balance is spent
     lastTick: now(),
     misses: 0,
     noMinerSaidAt: 0,
@@ -1155,6 +1191,8 @@ export async function watch(cfg, deps) {
     poor: new Map(), // miner -> until when it is left out of searches, after one found it without a good record or full
     refusals: 0, // opens the chain refused in this run because the miner's capacity was full
     failures: 0, // sessions that failed in this run with nothing left locked
+    failCost: 0, // what they cost, in all
+    startFree: 0, // the balance this run started with
     feed: null, // FLOP's offer feed as the last search read it
     feedAt: 0,
     bar: 0, // which of BARS a miner's record has to reach: lowered when searches find none
@@ -1200,6 +1238,17 @@ export async function watch(cfg, deps) {
 
   // The least a session locks now: the first of a run enough for the faucet's refill rule, later ones any miner's minimum.
   const floorNow = () => Math.max(cfg.minFlop, state.done.length === 0 ? FIRST_LEAST : 0);
+  // Whether the balance is spent: it can't cover the first session of another
+  // run, with the lowest minimum any listed miner asks, at the typical fee level
+  // of the last 3 hours, or at --max-level where that is lower (see spentOut).
+  const spentNow = () => spentOut(state.account.free, lockFor(state.cheapestAsk ?? 0, Math.max(cfg.minFlop, FIRST_LEAST)), lagNow(), cfg, state.levels);
+  // The fee level it is judged at, in words, for the log.
+  const spentText = () => {
+    const used = spentLevel(state.levels, cfg.maxLevel);
+    const typical = spentLevel(state.levels);
+    const hours = `the last ${cfg.lookbackHours} hours`;
+    return used < typical ? `${x(used)}, the highest fee level it opens at (the typical one of ${hours} is ${x(typical)})` : `the typical fee level of ${hours} (${x(used)})`;
+  };
   // What one session with a miner would lock and do. The lock is the miner's
   // minimum, or ten times what the turn's compute prices at where that is more,
   // so that the document isn't cut short for the escrow's sake (see documentRoom).
@@ -1508,6 +1557,7 @@ export async function watch(cfg, deps) {
     await refreshAccount();
     return readLevel(node);
   });
+  state.startFree = state.account.free;
   log(`Fee level now: ${x(first)}. Reading the last ${cfg.lookbackHours} hours of fee levels (about ${Math.round(((cfg.lookbackHours * 3600) / 30 / 18) * 1.2)} s)...`);
   state.levels = await patiently("Reading the fee history", async () => {
     const levels = await pastLevels(node, state.head, { hours: cfg.lookbackHours, every: 30, sleep });
@@ -1515,7 +1565,7 @@ export async function watch(cfg, deps) {
     return levels;
   });
   const sorted = [...state.levels].sort((a, b) => a - b);
-  log(`  typical ${x(sorted[Math.floor(sorted.length / 2)])}, lowest ${x(sorted[0])}, highest ${x(sorted.at(-1))}`);
+  log(`  typical ${x(typicalLevel(state.levels))}, lowest ${x(sorted[0])}, highest ${x(sorted.at(-1))}`);
   await patiently("The search for miners", () => refreshPicks(false));
 
   const lag = lagNow();
@@ -1525,7 +1575,8 @@ export async function watch(cfg, deps) {
   const need = ready.length ? needOf(ready) : lockFor(asks, floorNow());
   const least = need;
   const whose = least > lockFor(asks) + 1e-9 ? "a session would lock here" : ready.length ? "a ready miner takes" : state.cheapestAsk ? "any listed miner asks" : "worth opening";
-  const dip = targetLevel(state.levels, (cfg.deadline - now()) / 1000, cfg);
+  const secondsLeft = (cfg.deadline - now()) / 1000;
+  const dip = targetLevel(state.levels, secondsLeft, cfg);
   const afford = levelFor(state.account.free, least, lag, cfg);
   const targetNow = Math.min(dip, afford);
   const planned = Math.max(least, escrowFor(state.account.free, Math.max(0, targetNow), lag, cfg));
@@ -1573,6 +1624,8 @@ export async function watch(cfg, deps) {
         ...(most > 1 ? [`Sessions      up to ${most}, one after another, each with a different miner where it can${covered > 0 && ready.length ? `; this balance covers about ${Math.min(most, covered)}, and at about ${lasting(pace)} each the time given covers about ${inTime}` : ""}`] : []),
       ];
   plan.push(`Fee level     ${x(levelNow)} now`);
+  // The fee to open that the plan gives: at the level now when that is low enough, else at the target.
+  const openFee = OPEN_FEE * likelyLevel(lowNow ? levelNow : targetNow, lag);
   // The fee level is never below 1x, so a level under that is one the balance can't reach.
   if (targetNow < 1) {
     plan.push(`Goes when     never with this balance: ${flop(least)} is the least ${whose}, and the fee has to fit on top of that`);
@@ -1582,13 +1635,13 @@ export async function watch(cfg, deps) {
       afford < dip
         ? `(the highest level at which ${flop(least)}, the least ${whose}, fits beside the worst-case fee)`
         : dip <= cfg.good
-          ? `(${x(cfg.good)} or lower always counts as low enough)`
-          : `(the lowest ${Math.round(cfg.share * 100)}% of recent readings; less picky as the time runs out, but never above ${x(Math.min(cfg.maxLevel, afford))})`;
+          ? `(${x(Math.min(cfg.maxLevel, cfg.good))} or lower always counts as low enough)`
+          : `(${shareText(shareFor(secondsLeft, cfg))}; less picky as the time runs out, but never above ${x(Math.min(cfg.maxLevel, afford))})`;
     if (lowNow) {
       plan.push(
         `Goes when     the fee level is ${x(targetNow)} or lower and not climbing: it is now${ready.length ? "" : ", so it goes once a miner is ready"}`,
         `              ${reason}`,
-        `Fee           about ${flop(OPEN_FEE * likelyLevel(levelNow, lag))} a session if it opens at this level`,
+        `Fee           about ${flop(openFee)} a session if it opens at this level`,
         `              ${flop(OPEN_FEE * worstLevel(levelNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
         ...escrowLines,
       );
@@ -1599,7 +1652,7 @@ export async function watch(cfg, deps) {
         times > 0
           ? `              the level was that low at least ${times} time${times === 1 ? "" : "s"} in the last ${cfg.lookbackHours} hours`
           : `              the level has NOT been that low in the last ${cfg.lookbackHours} hours, so this may not find a moment`,
-        `Fee           an open started at ${x(targetNow)} should land near ${x(likelyLevel(targetNow, lag))}: about ${flop(OPEN_FEE * likelyLevel(targetNow, lag))} a session`,
+        `Fee           an open started at ${x(targetNow)} should land near ${x(likelyLevel(targetNow, lag))}: about ${flop(openFee)} a session`,
         `              ${flop(OPEN_FEE * worstLevel(targetNow, lag))} is kept back in case it lands late; what isn't used stays in the wallet`,
         ...escrowLines,
       );
@@ -1612,11 +1665,25 @@ export async function watch(cfg, deps) {
   }
   if (ready.length === 0 && state.empty > 0) plan.push(`Note          No miner checked has settled ${barText(BARS[0])} of its recent sessions. A run searches again, and after two such searches it takes one that settled ${barText(BARS[1])}, then ${barText(BARS[2])}.`);
   if (cfg.capped) plan.push(`Note          --max-level is treated as ${CLI_CEILING}: FLOP's CLI refuses to open above that.`);
+  if (cfg.good > OPEN_AT) {
+    const open = Math.min(cfg.maxLevel, cfg.good);
+    plan.push(`Note          --open-at ${cfg.good}: it opens at ${x(open)} or lower from the start, above ${x(OPEN_AT)} only when the level is not climbing. A session opened at ${x(open)} should land near ${x(likelyLevel(open, lag))} and pay about ${flop(OPEN_FEE * likelyLevel(open, lag))} to open; ${flop(OPEN_FEE * worstLevel(open, lag))} is kept back in case it lands late.`);
+  }
+  // Every session pays its own fee to open, so where that is a large part of what one locks, fewer sessions lose less.
+  if (targetNow >= 1 && openFee > lock / 10) plan.push(`Note          The fee to open, about ${flop(openFee)}, is more than a tenth of the ${flop(lock)} the first session would lock. Fewer sessions (--sessions) lose less to fees.`);
   if (cfg.documentUnused) plan.push("Note          --document only applies with --prompt-file. This session asks a short question.");
   else if (!cfg.source?.text) plan.push("Note          No --prompt-file, so each session asks one short question. A session does far more verified compute when the model reads a long text of yours.");
-  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. When FLOP's CLI ends without a clear result, the chain is watched: the run goes on once the session has settled, the escrow is back or the open can no longer land, and stops if FLOP is still locked after that. A failure that costs only fees leaves that miner out and the run goes on: up to ${MAX_REFUSALS} opens the chain refuses for a full miner, and up to ${MAX_FAILURES} failed sessions whose escrow came back.`, "");
+  plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. When FLOP's CLI ends without a clear result, the chain is watched: the run goes on once the session has settled, the escrow is back or the open can no longer land, and stops if FLOP is still locked after that. A failure that costs only fees leaves that miner out and the run goes on: up to ${MAX_REFUSALS} opens the chain refuses for a full miner, and up to ${MAX_FAILURES} failed sessions whose escrow came back, each costing no more than its open and its refund at the highest fee level seen for it and half as much again (${flop(FAIL_COST)} at least), and all of them no more than ${flop(FAIL_SHARE * state.startFree)}, a tenth of this balance. With half the escrow or more gone, it goes on only when FLOP's CLI and FLOPScan both show the refund.`, "");
   for (const line of plan) log(line, { plain: true });
 
+  // Run by the all-day command: a balance that can't cover a session at the
+  // typical fee level of the last 3 hours, or at --max-level where that is lower,
+  // ends the run here, so that the all-day command can claim. While it waits,
+  // the run looks again (see SPENT_EVERY).
+  if (cfg.report && spentNow()) {
+    log(`The balance can't cover a session at ${spentText()}, so this run ends here. Nothing was spent.`);
+    return { status: "spent", spent: true };
+  }
   if (cfg.dryRun) {
     if (firstPick && targetNow > 0) log(`Dry run: at the right moment it would run\n  npm run flop -- ${sessionArgs(firstPick, lock, `<the prompt: ${promptNote(firstPrompt)}>`).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`, { plain: true });
     log("Dry run finished. Nothing was spent.");
@@ -1632,6 +1699,7 @@ export async function watch(cfg, deps) {
   if (state.picks.length && now() - state.freshAt > 20_000) await refreshFresh().catch(() => {});
   // The search and the question took time on purpose; only a gap from here on is a pause.
   state.lastTick = now();
+  state.spentAt = now(); // the plan has just looked
 
   // ---- the loop: one reading a second ----
   while (now() < cfg.deadline) {
@@ -1733,6 +1801,19 @@ export async function watch(cfg, deps) {
     } else {
       state.waitingSince = null; // waiting for the fee level, which the deadline bounds
     }
+    // Run by the all-day command: while it waits, it looks again every SPENT_EVERY
+    // whether the balance is spent, and ends once it is, so that a claim can follow.
+    // Only here, with no open decided on: a session and its watch are awaited above.
+    if (cfg.report && !verdict.go && tick - state.spentAt >= SPENT_EVERY) {
+      state.spentAt = tick;
+      if (spentNow()) await refreshAccount().catch(() => {}); // not on a balance read minutes ago
+      if (spentNow()) {
+        const why = `the balance left can't cover a session at ${spentText()}`;
+        if (state.done.length) return finished(why);
+        log(`The balance can't cover a session at ${spentText()}, so this run ends here. No session of it settled.`);
+        return { status: "spent", spent: true };
+      }
+    }
     // Once a session has settled, a small rest of the balance isn't worth hours of waiting for a miner that fits it.
     if (state.done.length && state.waitingSince !== null && tick - state.waitingSince > IDLE_MS) {
       return finished(`no miner that the balance left covers has been ready for ${IDLE_MS / 60_000} minutes`);
@@ -1751,7 +1832,7 @@ export async function watch(cfg, deps) {
   }
   if (state.done.length) return finished("time is up");
   log(`Time is up and no moment was good enough (lowest fee level seen ${x(state.lowest)}${state.target > 0 ? `, needed ${x(state.target)} with a miner ready` : ""}). Nothing was spent.`);
-  return { status: "no-dip" };
+  return { status: "no-dip", spent: spentNow() };
 
   // ---- between sessions, and at the end ----
   // After a session, the other miners confirmed in the last search get a fresh look at their offers
@@ -1789,7 +1870,7 @@ export async function watch(cfg, deps) {
       const gn = total("gn");
       log(`Finished: ${state.done.length} session${state.done.length === 1 ? "" : "s"} settled, ${flop(total("amount"))} locked and paid out, ${flop(Math.max(0, total("fee")))} in fees${gn > 0 ? `, ${gn.toLocaleString("en-US")} G_n of verified compute in all` : ""}. It ends here because ${why}.`);
     }
-    return { ...state.done.at(-1), done: true, status: "settled", count: state.done.length, all: state.done, why };
+    return { ...state.done.at(-1), done: true, status: "settled", count: state.done.length, all: state.done, why, spent: spentNow() };
   }
   // The result of a run that a failed attempt ended.
   function closing(outcome) {
@@ -1816,6 +1897,7 @@ export async function watch(cfg, deps) {
     log(`Do not press Ctrl+C or close this window until it prints the result. That can take ${Math.max(25, Math.ceil((LIFETIME * state.blockSeconds) / 60) + 4)} minutes if the miner fails.`);
     let landed = null; // when our open got into a block, seen as the account's nonce going up
     let lastLevel = level;
+    let highest = level; // the highest fee level read from the start until the open landed
     let running = true;
     let before = state.account;
     const spy = (async () => {
@@ -1823,6 +1905,7 @@ export async function watch(cfg, deps) {
       while (running && now() - startedAt < 180_000) {
         try {
           const [account, current] = await Promise.all([readAccount(node, cfg.address), readLevel(node)]);
+          highest = Math.max(highest, current);
           if (account.nonce !== before.nonce) {
             landed = { seconds: (now() - startedAt) / 1000, level: lastLevel };
             return;
@@ -1834,6 +1917,8 @@ export async function watch(cfg, deps) {
     })();
     const run = await session;
     running = false;
+    // The fee level as the CLI ends: a refund it got for a failed session landed just before.
+    const ending = Promise.race([readLevel(node).catch(() => null), sleep(10_000).then(() => null)]);
     await spy;
     if (landed) {
       state.realLag = Math.max(4, landed.seconds); // the real delay, for any later attempt
@@ -1964,14 +2049,33 @@ export async function watch(cfg, deps) {
     // opened, the miner failed, and FLOP's CLI got the escrow refunded before it ended (it waits for
     // the channel's 20 minutes to pass). Then what it cost is fees, the fault lies with that miner
     // or its endpoint, and the run goes on without it, up to MAX_FAILURES times. It stops as before
-    // when the escrow is not back, when the outcome is in any doubt, when the fees were high, or
-    // when the wallet's own funds were the reason.
+    // when the escrow is not back, when the outcome is in any doubt, when the fees came to more than
+    // the session's fee levels explain, when such failures would have cost more than FAIL_SHARE of
+    // the balance the run started with in all, or when the wallet's own funds were the reason.
     // FLOPScan can be a few blocks behind, so the CLI's own confirmed refund counts as much as its "open".
     const live = Boolean(seen) && /^(open|settl|pending)/i.test(seen.status); // still open, or paid out
     // A channel that existed has to be shown closed. After a watch, FLOPScan saying there is no such channel counts too: the open landed and the chain rejected it.
     const closed = seen ? recovered || !live : cleared && seen === null ? true : result?.channel ? recovered : true;
-    if (result?.ok === false && read && after.nonce !== before.nonce && (!unclear || cleared) && !ownFunds && closed && spent > -1e-6 && spent < Math.min(FAIL_COST, amount / 2)) {
+    // What it may have cost, for the run to go on: see failLimit. The fee level is the highest the
+    // run knows for this session: at the start, each reading until the open landed, and the one as
+    // the CLI ended, just after any refund. Where it has no reading for a fee that was paid (the open
+    // was not seen landing, or the level could not be read as the CLI ended), it takes what the level
+    // could have reached, as for the fee kept back at an open (worstLevel), not a lower guess.
+    const endLevel = await ending;
+    const feeLevel = Math.max(highest, endLevel ?? 0, landed && endLevel !== null ? 0 : worstLevel(highest, lagNow()));
+    // Less than half the escrow lost, a lost escrow can't explain the loss, and the CLI's confirmed
+    // refund or FLOPScan's word is enough (closed). With half of it or more, as fees at a high level
+    // can come to with a small lock, the balance can't tell a refund from a lost escrow: then both
+    // have to say so, the CLI's confirmed refund and FLOPScan showing the channel closed unsettled.
+    const back = spent < amount / 2 || (recovered && Boolean(seen) && !live);
+    const feesOnly = result?.ok === false && read && after.nonce !== before.nonce && (!unclear || cleared) && !ownFunds && closed && spent > -1e-6 && spent < failLimit(feeLevel) && back;
+    // Each such failure may cost more at high fee levels, so what they cost in all is limited too.
+    // One that would take that over FAIL_SHARE of the balance the run started with stops it below.
+    const failTotal = state.failCost + Math.max(0, spent);
+    const failMost = FAIL_SHARE * state.startFree;
+    if (feesOnly && failTotal <= failMost) {
       state.failures += 1;
+      state.failCost += Math.max(0, spent);
       state.attempts -= 1; // counted on its own, not among the attempts that sent nothing
       state.cooling.set(pick.miner, Infinity);
       state.poor.set(pick.miner, Infinity);
@@ -1999,7 +2103,7 @@ export async function watch(cfg, deps) {
       return { done: true, status: "settled", amount, fee, level, landed, miner: pick.miner, gn: seen.gn, seenOn: "flopscan" };
     }
     log(`The session did NOT settle (${code || "no code"}: ${message || `the CLI ended without a result, exit ${run.code}`}).`);
-    const locked = spent > amount * 0.9; // the escrow hasn't come back
+    const locked = !feesOnly && spent > amount * 0.9; // the escrow hasn't come back
     if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}${stillOpen(seen) ? `: the escrow stays locked until the miner settles it or the channel, which lasts ${LIFETIME} blocks, is timed out` : ""}.`);
     else if (seen === null) log("FLOPScan shows no channel opened by this wallet with this miner since the attempt began.");
     else log("FLOPScan did not answer, so the channel could not be looked up.");
@@ -2010,12 +2114,33 @@ export async function watch(cfg, deps) {
       log(`${spent > 1e-6 ? `It cost ${flop(spent)} in fees.` : "The balance has not changed."} Balance now ${flop(after.free)}.${result?.channel ? ` Channel ${clean(result.channel, 70)}.` : ""}`);
     }
     if (result?.diagnostics?.recovery?.outcome) log(`The CLI's recovery: ${clean(result.diagnostics.recovery.code, 40)} (${clean(result.diagnostics.recovery.outcome, 20)}).`);
+    if (feesOnly) log(`The sessions of this run that failed with their escrow back, this one included, cost ${flop(failTotal)} in fees in all: more than ${flop(failMost)}, a tenth of the balance it started with.`);
     log("Stopping here so you can look before anything else is spent.");
     return { done: true, status: "stopped", reason: "failed", spent, locked: Boolean(locked), channel: seen?.channelId ?? result?.channel ?? null, seen: seen?.status ?? null };
   }
 }
 
 // ---------- the command-line tool ----------
+
+// The reasons a run stops for, with exit 3, that leave nothing locked:
+// attempts that sent nothing, opens the chain refused for a full miner, and
+// sessions that failed with their escrow back in the wallet.
+export const NOTHING_LOCKED = ["attempts", "refused", "failures"];
+
+// A run's exit code, and the result a run started by the all-day command
+// leaves in auto-result.json. Exit 0: it settled a session (or was a dry run);
+// 2: it spent nothing; 3: it stopped, for `reason`. `locked` is false only
+// when the run knows nothing is locked: it ended without stopping, or stopped
+// for one of NOTHING_LOCKED. Any other stop, or one it can't tell, counts as
+// FLOP locked or the outcome unclear.
+export function resultOf(outcome) {
+  const status = typeof outcome?.status === "string" ? outcome.status : "unknown";
+  const code = status === "settled" || status === "dry-run" ? 0 : ["no-dip", "declined", "spent"].includes(status) ? 2 : 3;
+  const reason = code === 3 ? (typeof outcome?.reason === "string" && outcome.reason ? outcome.reason : "unknown") : null;
+  const locked = code === 3 && !(status === "stopped" && NOTHING_LOCKED.includes(reason) && outcome.locked !== true);
+  const settled = Number.isInteger(outcome?.count) && outcome.count > 0 ? outcome.count : 0;
+  return { code, status, spent: outcome?.spent === true, settled, reason, locked };
+}
 
 function stop(message) {
   console.error(message);
@@ -2049,6 +2174,11 @@ async function main() {
   const installed = ["node_modules/@flop-labs/cli/dist/cli.js", "node_modules/@flop-labs/sdk/package.json"].every((file) => existsSync(projectFile(file)));
   if (!existsSync(launcher) || !installed) stop("FLOP's CLI is not installed in this project. Run: npm install --ignore-scripts");
   if (typeof WebSocket !== "function") stop("This needs Node.js 22 or newer.");
+  // One command at a time (see lock.mjs). A dry run spends nothing and doesn't take the lock.
+  const dryRun = process.argv.includes("--dry-run");
+  const lock = dryRun ? null : takeLock("auto", { log: (line) => console.log(line) });
+  if (lock?.held) stop(lock.message);
+  if (lock) process.on("exit", lock.release);
 
   let settings;
   try {
@@ -2099,7 +2229,7 @@ async function main() {
     deadline,
     maxLevel: Math.min(CLI_CEILING, maxLevel),
     capped: maxLevel > CLI_CEILING,
-    good: 30, // open straight away at or below this
+    good: numberOption("--open-at", OPEN_AT, OPEN_AT, CLI_CEILING), // open straight away at or below this
     share: 0.03, // a level in the lowest 3% of recent readings counts as a dip
     patienceMin: 3, // the last minutes, when anything up to maxLevel is taken
     keep: 0.3, // FLOP always left in the wallet
@@ -2116,7 +2246,8 @@ async function main() {
     beatMs: 300_000,
     model,
     prefer,
-    dryRun: process.argv.includes("--dry-run"),
+    dryRun,
+    report: Boolean(lock?.child), // started by the all-day command: end when the balance is spent, after the plan or while waiting, and leave the result
   };
   if (cfg.minFlop > cfg.maxFlop) stop("--min-flop can't be more than --max-flop.");
 
@@ -2178,7 +2309,10 @@ async function main() {
     const outcome = await watch(cfg, deps);
     node.close();
     await Promise.race([capacity.close(), new Promise((done) => setTimeout(done, 3000))]);
-    process.exit(outcome.status === "settled" || outcome.status === "dry-run" ? 0 : outcome.status === "no-dip" || outcome.status === "declined" ? 2 : 3);
+    const result = resultOf(outcome);
+    // For the all-day command: whether the balance is spent, and when it stopped, why and whether FLOP is locked.
+    if (cfg.report) writeResult({ id: lock.id, at: Date.now(), ...result });
+    process.exit(result.code);
   } catch (error) {
     node.close();
     log(`Stopped: ${error.message}`);

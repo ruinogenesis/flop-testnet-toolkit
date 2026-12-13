@@ -4,6 +4,10 @@ node_modules/
 !.env.example
 *.log
 
+# One command at a time (scripts/lock.mjs), and files part-written by the all-day command
+run.lock
+*.part
+
 # Local tool settings (Claude Code, editors)
 .claude/
 .vscode/
