@@ -115,7 +115,7 @@ What it does:
 
 Leave its window open and the computer awake: once it says a session is starting, FLOP's CLI has to keep running to settle or refund it. Between sessions, Ctrl+C stops it without cost. Everything it prints also goes to `auto.log`, and the faucet helper's lines go to `claim.log`, each with the date.
 
-Options: `--hours N` or `--until HH:MM` for the window, `--sessions N`, `--prompt-file <path>`, `--document N`, `--max-level`, `--open-at N` (open at this level or lower from the start, above 30x only when the level is not climbing; 30 to 50), `--spend least` (lock only each miner's minimum), `--max-flop` (never lock more than this in a session, and leave out miners whose minimum is above it), `--min-flop` (never lock less than this), `--model`, `--prefer <miner>[,<miner>]`, `--yes`.
+Options: `--hours N` or `--until HH:MM` for the window, `--sessions N`, `--prompt-file <path>`, `--document N`, `--max-level`, `--open-at N` (open at this level or lower from the start, above 30x only when the level is not climbing; 30 to 50), `--spend least` (lock only each miner's minimum), `--max-flop` (never lock more than this in a session, and leave out miners whose minimum is above it), `--min-flop` (never lock less than this), `--model`, `--prefer <miner>[,<miner>]`, `--yes`, `--plain` (no colours and no panel: see "The terminal display").
 
 ## All day
 
@@ -136,6 +136,42 @@ npm run allday -- --hours 48 --share-folder path/to/a-folder
 ```json
 { "sessions": 10, "maxFlop": 2, "openAt": 30, "pause": false }
 ```
+
+## The terminal display
+
+In a terminal, `npm run auto`, `npm run allday` and `npm run faucet:claim` print their lines as before, in colour, and keep a small panel of 3 to 6 lines at the bottom of the window, updated in place. During a session of a run that `npm run allday` started, with the made-up figures of the demo, it reads:
+
+```
+NOW     SESSION 1 of up to 3 with demo-miner-1 (demo/model-8b), 1.11 FLOP | running 1 min 30 s, can take up to 25 min
+FEE     29x last read, falling | goes at 30x or lower | lowest seen 29x
+WALLET  42.00 FLOP | 0.95 FLOP kept back at this fee level
+RUN     settled 0 | failed 0 | nothing locked | 2 h 54 min left
+ALL DAY run 1 | 22 h 54 min left in all | claims 0 of 3 in 24 h, a slot is free | then: a claim if the balance is spent, else the next run
+CTRL+C  do not press Ctrl+C: a session is in progress
+```
+
+- **A run** shows what it is doing (looking for miners, watching the fee level, a session with its miner, how long it has run and the longest it can take, or a channel or an open being watched, with the blocks and minutes left), the fee level, whether it is rising or falling, the level it goes at and the lowest seen, the balance and what is kept back for fees, the run's sessions that settled, failed or left FLOP locked, with their FLOP, the time left, and whether Ctrl+C is safe right now.
+- **A claim** shows the tries so far, the faucet's last answer in plain words, a countdown to the next try, never sooner than the faucet's own wait, and the minutes left. The faucet doesn't say where a claim is in its queue, so neither does the panel.
+- **`npm run allday`** shows the runs so far, the time left, the claims of the last 24 hours and when a slot is free, and what it does next. While a run or a claim it started has the window, the panel is that one's, with an `ALL DAY` line that gives the same facts.
+
+Settled and paid are green; stops, failures and anything locked are red; waiting and warnings are yellow; details are dim. The words are the same as without colour. `npm run balance`, `npm run scout` and `npm run wallet:check` get the colours, and no panel.
+
+The display only shows what the command already knows. It sends nothing and reads nothing, and nothing a run decides, spends or waits for depends on it. `auto.log` and `claim.log` stay plain text, with the same lines as before.
+
+It is off when the output goes to a pipe or a file, and with any of these:
+
+| Setting | Effect |
+|---|---|
+| `--plain` | No colours and no panel. `npm run allday -- --plain` passes it on to the runs and claims it starts |
+| `FLOP_TOOLKIT_PLAIN=1` | The same, for every command started with it set. In PowerShell: `$env:FLOP_TOOLKIT_PLAIN = "1"` |
+| `TERM=dumb` or `NODE_ENV=test` | The same |
+| `NO_COLOR`, set to anything | No colours; the panel stays |
+
+When it is off the output is exactly what 0.4.12 printed. A window narrower than 40 columns, or too short to leave 4 lines above the panel, gets no panel, only colours. The panel's lines are cut to the window's width and never wrap, it is drawn again when the window is resized, and it uses plain ASCII, so that the console of Windows PowerShell 5.1 shows it too. Before the question `Type yes to start:` the panel goes away, and whichever way a command ends it is cleared and the cursor shown again. Ctrl+C means what it meant before.
+
+`TOOLKIT_ALLDAY_PANEL` is internal: `npm run allday` gives it to the runs and claims it starts, for their `ALL DAY` line, and each takes it out of its environment at once, so FLOP's CLI never gets it. There is no need to set it.
+
+`npm run ui:demo` plays a short made-up run through the display, in about a minute: a search, a wait for the fee level, a session that settles, one that fails, a channel that stays locked, a claim that waits at the faucet, and Ctrl+C. Every name and figure in it is invented. It reads no `.env`, contacts nothing and spends nothing. `npm run ui:demo -- --fast` leaves out the pauses.
 
 ## What a session asks
 
@@ -199,6 +235,8 @@ On the live network, runs of 0.4.11 have since settled sessions, and its claim h
 
 0.4.12 adds `npm run allday`, `--open-at` and the lock that lets one command run at a time. A failed session with its escrow back is judged by the fee levels of that session, and a balance is judged spent at `--max-level` at most. None of it has run live yet. Its tests drive the all-day loop with stand-ins for the runs, the claims, FLOPScan and the clock. The rows of FLOPScan's list of a wallet's transactions have been seen, but not what holds them, so its count of the faucet's grants has not been checked against a real answer, and Ctrl+C has not been tried on Windows.
 
+0.4.13 adds the terminal display. Its tests ran the real commands against stand-ins for FLOP's node, the public pages, the miners, FLOP's CLI and the faucet: with the display off the output and the log files were those of 0.4.12 byte for byte, with it on the log files were, and a terminal simulator showed one panel at most, at the bottom, through resizes and the output of the runs `npm run allday` starts. It has not yet been seen in a real Windows console, nor on the live network.
+
 ## Quick start
 
 You need Node.js 22 or later.
@@ -228,6 +266,9 @@ Without `--prompt-file` each session asks one short question, which is far less 
 | `npm run allday` | Runs `npm run auto` one run after another, for 24 hours unless told otherwise, and claims from the faucet only when a run says the balance is spent, at most 3 times in any 24 hours; options `--hours N` (1 to 72), `--share-folder <path>` and those of `npm run auto` | Wallet settings (the password only reaches FLOP's CLI) |
 | `npm run flop -- …` | FLOP's official CLI, with a clean environment | Nothing |
 | `npm run flop -- --wallet …` | The same, with the wallet attached; `session run` and `faucet request` only | Wallet settings |
+| `npm run ui:demo` | Plays a made-up run through the terminal display; contacts nothing; `--fast` leaves out the pauses | Nothing |
+
+All of them but `npm run flop` take `--plain`: no colours and no panel (see "The terminal display").
 
 A paid session, with the values the scout prints:
 
@@ -274,6 +315,8 @@ Everything lives in `.env`. Copy `.env.example` to start.
 | `scripts/capacity.mjs` | Read-only check of a miner's free capacity, with FLOP's SDK, for the watcher |
 | `scripts/allday.mjs` | All-day command: runs one after another, and a claim when the balance is spent |
 | `scripts/lock.mjs` | One command at a time, and a run's result for the all-day command |
+| `scripts/display.mjs` | Terminal display: colours, and the panel at the bottom of the window |
+| `scripts/ui-demo.mjs` | The display's demo, with made-up data |
 
 ## Security notes
 

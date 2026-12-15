@@ -38,6 +38,7 @@
 //                  --model qwen/qwen3-32b-fp8   only miners serving this model
 //                  --prefer <miner>[,<miner>]   try these miners first
 //                  --yes             skip the question at the start
+//                  --plain           no colours and no panel at the bottom of the window (see display.mjs)
 
 import { spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
@@ -52,6 +53,7 @@ import {
   blake2b, checkProof, clean, decodeFixedU128, getJson, hex, infoProof, plainName, sessionKey, shortPrompt, ss58PublicKey, unhex, units,
 } from "./scout.mjs";
 import { takeLock, writeResult } from "./lock.mjs";
+import { autoPanel, screenChunks, startDisplay, takeAlldayFacts } from "./display.mjs";
 
 // ---------- what the chain charges (measured on Testnet runtime 1014049, 7 Dec 2026) ----------
 
@@ -1078,14 +1080,17 @@ export function launch(args, { echo, killAfterMs, file = launcher } = {}) {
         finish(result.ok === false ? 1 : 0);
       }, 30_000);
     };
+    // With the display on, what the CLI prints reaches the terminal with its control characters shown as ? (see display.mjs).
+    const shownOut = screenChunks(echo ? process.stdout : null);
+    const shownErr = screenChunks(echo ? process.stderr : null);
     child.stdout.on("data", (chunk) => {
       stdout += chunk;
-      if (echo) process.stdout.write(chunk);
+      if (echo) process.stdout.write(shownOut(chunk));
       sawResult();
     });
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
-      if (echo) process.stderr.write(chunk);
+      if (echo) process.stderr.write(shownErr(chunk));
       sawResult();
     });
     child.on("error", (error) => {
@@ -1156,6 +1161,15 @@ const workNote = (gn) => Number(gn.toPrecision(2)).toLocaleString("en-US");
 
 export async function watch(cfg, deps) {
   const { node, now, sleep, log } = deps;
+  // What the terminal display shows (see display.mjs), when it is on: `facts`
+  // is a function, called only then. It only reads what the run already
+  // knows, and nothing the run does depends on it.
+  const show = (facts) => {
+    if (!deps.show) return;
+    try {
+      deps.show(facts());
+    } catch {}
+  };
   const state = {
     levels: [], // one reading every 15 seconds, for the last cfg.lookbackHours
     lastKept: 0,
@@ -1495,9 +1509,12 @@ export async function watch(cfg, deps) {
     const until = headNow() + OPEN_DEAD;
     const giveUp = now() + OPEN_DEAD * Math.max(1, state.blockSeconds) * 3000;
     let said = now();
+    const showLeft = () => show(() => ({ doing: "open-watch", blocks: Math.max(0, until - state.head), minutes: minutesOf(Math.max(0, until - state.head)) }));
+    showLeft();
     for (;;) {
       await sleep(15_000);
       const fresh = await refreshHead().then(() => true, () => false);
+      showLeft();
       const account = await readAccount(node, cfg.address).catch(() => null);
       if (account && account.nonce !== before.nonce) return { landed: true, account };
       if (account && fresh && state.head >= until) return { landed: false, account };
@@ -1526,6 +1543,7 @@ export async function watch(cfg, deps) {
       account = (await readAccount(node, cfg.address).catch(() => null)) ?? account;
       if (seen && !stillOpen(seen)) break;
       const from = seen?.openedBlock ?? first?.openedBlock ?? fromHead;
+      show(() => ({ doing: "channel-watch", channel: seen?.channelId ?? channel, blocks: Math.max(0, from + WATCH_BLOCKS - state.head), minutes: minutesOf(Math.max(0, from + WATCH_BLOCKS - state.head)) }));
       if ((fresh && state.head >= from + WATCH_BLOCKS) || now() > giveUp) break;
       if (now() - said >= cfg.beatMs) {
         said = now();
@@ -1552,12 +1570,14 @@ export async function watch(cfg, deps) {
       }
     }
   };
+  show(() => ({ doing: "node", deadline: cfg.deadline }));
   const first = await patiently("Reading FLOP's node", async () => {
     await refreshHead();
     await refreshAccount();
     return readLevel(node);
   });
   state.startFree = state.account.free;
+  show(() => ({ doing: "history", level: first, balance: state.account.free }));
   log(`Fee level now: ${x(first)}. Reading the last ${cfg.lookbackHours} hours of fee levels (about ${Math.round(((cfg.lookbackHours * 3600) / 30 / 18) * 1.2)} s)...`);
   state.levels = await patiently("Reading the fee history", async () => {
     const levels = await pastLevels(node, state.head, { hours: cfg.lookbackHours, every: 30, sleep });
@@ -1566,6 +1586,7 @@ export async function watch(cfg, deps) {
   });
   const sorted = [...state.levels].sort((a, b) => a - b);
   log(`  typical ${x(typicalLevel(state.levels))}, lowest ${x(sorted[0])}, highest ${x(sorted.at(-1))}`);
+  show(() => ({ doing: "search" }));
   await patiently("The search for miners", () => refreshPicks(false));
 
   const lag = lagNow();
@@ -1673,6 +1694,7 @@ export async function watch(cfg, deps) {
   if (targetNow >= 1 && openFee > lock / 10) plan.push(`Note          The fee to open, about ${flop(openFee)}, is more than a tenth of the ${flop(lock)} the first session would lock. Fewer sessions (--sessions) lose less to fees.`);
   if (cfg.documentUnused) plan.push("Note          --document only applies with --prompt-file. This session asks a short question.");
   else if (!cfg.source?.text) plan.push("Note          No --prompt-file, so each session asks one short question. A session does far more verified compute when the model reads a long text of yours.");
+  show(() => ({ doing: "plan", level: levelNow, target: targetNow, balance: state.account.free }));
   plan.push(`Limits        ${most > 1 ? `Up to ${most} sessions, one at a time` : "ONE session"}. Signed offers only. When FLOP's CLI ends without a clear result, the chain is watched: the run goes on once the session has settled, the escrow is back or the open can no longer land, and stops if FLOP is still locked after that. A failure that costs only fees leaves that miner out and the run goes on: up to ${MAX_REFUSALS} opens the chain refuses for a full miner, and up to ${MAX_FAILURES} failed sessions whose escrow came back, each costing no more than its open and its refund at the highest fee level seen for it and half as much again (${flop(FAIL_COST)} at least), and all of them no more than ${flop(FAIL_SHARE * state.startFree)}, a tenth of this balance. With half the escrow or more gone, it goes on only when FLOP's CLI and FLOPScan both show the refund.`, "");
   for (const line of plan) log(line, { plain: true });
 
@@ -1728,6 +1750,13 @@ export async function watch(cfg, deps) {
 
     const readyNow = readyPicks();
     const verdict = decide({ level, previous: state.previous, levels: state.levels, secondsLeft: (cfg.deadline - tick) / 1000, balance: state.account.free, lag: lagNow(), cfg, need: needOf(readyNow), floor: floorNow() });
+    show(() => ({
+      doing: "watch", level, trend: state.previous === null ? null : level > state.previous ? "rising" : level < state.previous ? "falling" : "steady",
+      target: verdict.target, lowest: state.lowest, ready: readyNow.length, searching: state.searching,
+      balance: state.account.free, kept: OPEN_FEE * worstLevel(level, lagNow()) + cfg.keep,
+      settled: state.done.length, settledFlop: state.done.reduce((sum, s) => sum + (Number(s.amount) || 0), 0),
+      failed: state.failures, failCost: state.failCost, refused: state.refusals, locked: 0,
+    }));
     state.previous = level;
     state.target = verdict.target;
 
@@ -1894,7 +1923,9 @@ export async function watch(cfg, deps) {
     const session = deps.runSession(pick, amount, asking.prompt);
     log(`SESSION STARTING at fee level ${x(level)}: ${flop(amount)} to ${pick.name} (${pick.slug}), with ${promptNote(asking)}.${most > 1 ? ` Session ${state.done.length + 1} of up to ${most}.` : ""}`);
     // A channel lasts 1200 blocks, and FLOP's CLI has it refunded only after that.
-    log(`Do not press Ctrl+C or close this window until it prints the result. That can take ${Math.max(25, Math.ceil((LIFETIME * state.blockSeconds) / 60) + 4)} minutes if the miner fails.`);
+    const longest = Math.max(25, Math.ceil((LIFETIME * state.blockSeconds) / 60) + 4);
+    log(`Do not press Ctrl+C or close this window until it prints the result. That can take ${longest} minutes if the miner fails.`);
+    show(() => ({ doing: "session", session: { n: state.done.length + 1, most, miner: pick.name, slug: pick.slug, amount, since: startedAt, longest } }));
     let landed = null; // when our open got into a block, seen as the account's nonce going up
     let lastLevel = level;
     let highest = level; // the highest fee level read from the start until the open landed
@@ -1917,6 +1948,7 @@ export async function watch(cfg, deps) {
     })();
     const run = await session;
     running = false;
+    show(() => ({ doing: "result" }));
     // The fee level as the CLI ends: a refund it got for a failed session landed just before.
     const ending = Promise.race([readLevel(node).catch(() => null), sleep(10_000).then(() => null)]);
     await spy;
@@ -2017,7 +2049,13 @@ export async function watch(cfg, deps) {
       log(`FLOP's CLI ended before this session's outcome was known (${code || "no code"}: ${message || `exit ${run.code}`}).`);
       log(`${seen ? `FLOPScan shows channel ${seen.channelId} as ${seen.status}` : "FLOPScan can't show the channel right now"}. ${spent > amount * 0.9 ? `The escrow of ${flop(amount)} is locked in it, not lost: the miner can still settle the session, and the escrow comes back if the channel is timed out.` : "The escrow is back in the wallet."}`);
       log(`Watching the channel for up to about ${minutesOf(WATCH_BLOCKS)} minutes from its open (its ${LIFETIME} blocks, and ${WATCH_BLOCKS - LIFETIME} more). Nothing else is opened meanwhile.`);
+      show(() => {
+        const left = Math.max(0, (seen?.openedBlock ?? fromHead) + WATCH_BLOCKS - state.head);
+        return { doing: "channel-watch", channel: seen?.channelId ?? result?.channel ?? null, blocks: left, minutes: minutesOf(left), locked: spent > amount * 0.9 ? amount : 0 };
+      });
       const watched = await channelWatch(pick, startedAt, result?.channel, seen, fromHead);
+      // Locked after the watch: nothing once FLOPScan shows the channel closed or settled, else as the balance says.
+      show(() => ({ doing: "result", locked: (watched.seen && !stillOpen(watched.seen)) || before.free - (watched.account ?? after).free <= amount * 0.9 ? 0 : amount }));
       seen = watched.seen;
       if (watched.account) {
         after = watched.account;
@@ -2171,6 +2209,18 @@ export function deadlineFrom(until, hours, now) {
 }
 
 async function main() {
+  // Colours and the panel, only in a terminal (see display.mjs). Null when off: then nothing changes.
+  const display = startDisplay();
+  // What npm run allday tells this run for its panel, read once and taken out of
+  // the environment before any process is started: it never reaches FLOP's CLI.
+  const fromAllday = takeAlldayFacts();
+  // A redraw of the panel. The display catches its own errors; this is one more
+  // guard, so that no session can be stopped or its result lost on it.
+  const redraw = () => {
+    try {
+      display?.update();
+    } catch {}
+  };
   const installed = ["node_modules/@flop-labs/cli/dist/cli.js", "node_modules/@flop-labs/sdk/package.json"].every((file) => existsSync(projectFile(file)));
   if (!existsSync(launcher) || !installed) stop("FLOP's CLI is not installed in this project. Run: npm install --ignore-scripts");
   if (typeof WebSocket !== "function") stop("This needs Node.js 22 or newer.");
@@ -2263,6 +2313,9 @@ async function main() {
   const node = chain();
   const capacity = capacityReader();
   let sessionRunning = false;
+  // What the panel shows: what the run has shown so far, and whether a session is in progress.
+  const facts = { doing: "start", deadline, allday: fromAllday };
+  display?.setPanel((at) => autoPanel({ ...facts, sessionRunning }, at));
   process.on("SIGINT", () => {
     if (sessionRunning) {
       console.log("\nA session is in progress, so this is not stopping. The CLI has to keep running to settle or refund it.");
@@ -2271,6 +2324,12 @@ async function main() {
     console.log("\nStopped. No session is in progress, so nothing more is spent.");
     process.exit(130);
   });
+  // Under npm run allday, Ctrl+C reaches it as well: it starts nothing new after this run. The panel says so.
+  if (display && facts.allday)
+    process.on("SIGINT", () => {
+      facts.allday.stopping = true;
+      redraw();
+    });
 
   const deps = {
     node,
@@ -2281,10 +2340,12 @@ async function main() {
     capacity,
     runSession: async (pick, amount, prompt) => {
       sessionRunning = true;
+      redraw();
       try {
         return await runSession(pick, amount, prompt);
       } finally {
         sessionRunning = false;
+        redraw();
       }
     },
     confirm: async () => {
@@ -2293,6 +2354,7 @@ async function main() {
         console.log("Start it from a terminal, or add --yes.");
         return false;
       }
+      display?.hold(); // no panel at the question
       const ask = createInterface({ input: process.stdin, output: process.stdout });
       const answer = await new Promise((resolve) => {
         ask.on("SIGINT", () => resolve("")); // Ctrl+C at the question means no
@@ -2300,8 +2362,15 @@ async function main() {
         ask.question("Type yes to start: ").then(resolve, () => resolve(""));
       });
       ask.close();
+      display?.release();
       return /^y(es)?$/i.test(String(answer).trim());
     },
+    show: display
+      ? (update) => {
+          Object.assign(facts, update);
+          display.update();
+        }
+      : undefined,
   };
 
   log(`flop-testnet-toolkit auto-session${cfg.dryRun ? " (dry run)" : ""}`);

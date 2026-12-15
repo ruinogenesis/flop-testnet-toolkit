@@ -8,6 +8,9 @@ import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
+import { colourOutput } from "./display.mjs";
+
+colourOutput(); // in a terminal only, and not with --plain (see display.mjs)
 
 function stop(message) {
   console.error(message);

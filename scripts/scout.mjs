@@ -16,6 +16,7 @@
 
 import { randomInt } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { colourOutput } from "./display.mjs";
 
 export const FLOPSCAN = "https://testnet.flopscan.io";
 // Community list of miner endpoints. Since 7 Dec it shows only its own miners unless asked
@@ -696,6 +697,7 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  colourOutput(); // in a terminal only, and not with --plain (see display.mjs)
   main().catch((error) => {
     console.error(`Stopped: ${error.message}`);
     process.exit(1);

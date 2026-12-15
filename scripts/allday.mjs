@@ -33,7 +33,9 @@
 //   options each run gets, with the same limits as in npm run auto:
 //     --sessions --max-flop --min-flop --max-level --open-at --spend
 //     --prompt-file --document --model --prefer
-//   --yes   skip the question at the start
+//   --yes     skip the question at the start
+//   --plain   no colours and no panel at the bottom of the window, for this
+//             command and the runs and claims it starts (see display.mjs)
 //
 // settings.json in the share folder is read before each run and each claim,
 // as data and nothing else: a plain file of at most 4 KB, holding one JSON
@@ -59,6 +61,7 @@ import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
 import { CLI_CEILING, NOTHING_LOCKED, OPEN_AT, localDay, plainText } from "./auto.mjs";
 import { balanceOf } from "./claim-faucet.mjs";
+import { ALLDAY_ENV, alldayPanel, startDisplay } from "./display.mjs";
 import { LOCK_ENV, clearResult, readResult, takeLock } from "./lock.mjs";
 import { FLOPSCAN, SS58, clean, getJson } from "./scout.mjs";
 
@@ -96,7 +99,8 @@ export function optionsFrom(argv) {
       yes = true;
       continue;
     }
-    if (!VALUED.includes(arg)) throw new Error(`${clean(arg, 40) || "An empty word"} is not an option of npm run allday. Its options are ${VALUED.join(" ")} and --yes.`);
+    if (arg === "--plain") continue; // read by the display (see display.mjs) and passed on to the runs and claims
+    if (!VALUED.includes(arg)) throw new Error(`${clean(arg, 40) || "An empty word"} is not an option of npm run allday. Its options are ${VALUED.join(" ")}, --yes and --plain.`);
     if (given.has(arg)) throw new Error(`${arg} is given twice.`);
     const value = argv[i + 1];
     if (value === undefined || String(value).startsWith("--")) throw new Error(`${arg} needs a value.`);
@@ -347,9 +351,17 @@ const how = (ended) => (ended.signal ? `ended by ${ended.signal}` : ended.error 
 // of FLOPScan; claims is a claimStore; readSettings(); copyLogs(); readBalance();
 // confirm(); sleep(ms), which ends early once stop.requested is set by Ctrl+C;
 // now(), log(line), choose(min, max) for a whole number from min to max - 1.
+// show(facts), if given, tells the terminal display what is going on (facts()
+// is called only then): it only reads, and nothing here depends on it.
 // Resolves to the exit code.
 export async function allday(cfg, deps) {
   const { now, sleep, log, choose, stop } = deps;
+  const show = (facts) => {
+    if (!deps.show) return;
+    try {
+      deps.show(facts());
+    } catch {}
+  };
   const end = now() + cfg.hours * HOUR;
   const copy = () => deps.copyLogs?.();
   const interrupted = () => {
@@ -399,6 +411,9 @@ export async function allday(cfg, deps) {
     return 2;
   }
   log("Going. Leave this window open. Ctrl+C stops it once the step that is going has ended; nothing new starts after it.");
+  // The claims of the last 24 hours and when a slot is free, for the display.
+  const counted = () => ({ claims: recentCount(claims, now()), slot: nextSlot(claims, now()) });
+  show(() => ({ doing: "starting", end, runs: 0, most: CLAIMS_A_DAY, ...counted() }));
 
   let needClaim = false; // the last run said the balance is spent
   let unsettled = false; // a claim was paid and no run has settled a session since
@@ -424,7 +439,9 @@ export async function allday(cfg, deps) {
     if (use.pause) {
       if (!paused) log("settings.json says pause, so no run or claim starts. It looks again every few minutes.");
       paused = true;
-      await sleep(Math.min(choose(LOOK_MS[0], LOOK_MS[1] + 1), Math.max(0, end - now())));
+      const look = Math.min(choose(LOOK_MS[0], LOOK_MS[1] + 1), Math.max(0, end - now()));
+      show(() => ({ doing: "paused", until: now() + look, ...counted() }));
+      await sleep(look);
       continue;
     }
     if (paused) log("settings.json no longer says pause.");
@@ -436,6 +453,7 @@ export async function allday(cfg, deps) {
         const wake = opens + choose(SLOT_MS[0], SLOT_MS[1] + 1);
         if (wake > end) return over(`the balance is spent and ${recentCount(claims, now())} claims are counted in the last 24 hours. The next slot opens at about ${when(opens)}, after this command's end`);
         log(`The balance is spent and ${recentCount(claims, now())} claims are counted in the last 24 hours. Waiting until about ${when(wake)}, a few minutes after the next slot opens.`);
+        show(() => ({ doing: "slot", until: wake, ...counted() }));
         await sleep(wake - now());
         continue;
       }
@@ -447,6 +465,7 @@ export async function allday(cfg, deps) {
         return halt(`the claim could not be recorded (${clean(error?.message, 120)}), so it is not made`);
       }
       log(`The balance is spent. Claiming from the faucet: npm run faucet:claim. Claim ${recentCount(claims, now())} of at most ${CLAIMS_A_DAY} in 24 hours.`);
+      show(() => ({ doing: "claim", ...counted() }));
       const minutes = Math.min(360, Math.floor((end - now()) / MINUTE));
       const ended = await deps.runClaim(["--minutes", String(minutes)]);
       copy();
@@ -455,7 +474,9 @@ export async function allday(cfg, deps) {
       log("The claim was paid. The next run starts after a pause.");
       needClaim = false;
       unsettled = true;
-      await sleep(choose(PAUSE_MS[0], PAUSE_MS[1] + 1));
+      const pause = choose(PAUSE_MS[0], PAUSE_MS[1] + 1);
+      show(() => ({ doing: "pause", until: now() + pause, ...counted() }));
+      await sleep(pause);
       continue;
     }
 
@@ -465,6 +486,7 @@ export async function allday(cfg, deps) {
     deps.clearResult();
     runs += 1;
     log(`Run ${runs}: npm run auto -- ${shown(args)}`);
+    show(() => ({ doing: "run", runs, ...counted() }));
     const started = now();
     const ended = await deps.runAuto(args);
     copy();
@@ -476,7 +498,9 @@ export async function allday(cfg, deps) {
       stopped += 1;
       if (stopped >= STOPPED_RUNS) return halt(`${STOPPED_RUNS} runs in a row stopped with nothing locked, the last on ${STOPPED_ON[said.reason]}. See auto.log. No claim is made`);
       log(`Run ${runs} stopped on ${STOPPED_ON[said.reason]}, with nothing locked (exit 3). No claim is made for it. The next run starts after a pause of 5 to 15 minutes.`);
-      await sleep(choose(AFTER_STOP_MS[0], AFTER_STOP_MS[1] + 1));
+      const pause = choose(AFTER_STOP_MS[0], AFTER_STOP_MS[1] + 1);
+      show(() => ({ doing: "after-stop", until: now() + pause, ...counted() }));
+      await sleep(pause);
       continue;
     }
     if (ended.code !== 0 && ended.code !== 2) {
@@ -494,7 +518,9 @@ export async function allday(cfg, deps) {
       continue;
     }
     log(`Run ${runs} ${said ? "ended with enough left for another session" : "left no result, so the balance is not taken as spent"}. The next run starts after a pause.`);
-    await sleep(choose(PAUSE_MS[0], PAUSE_MS[1] + 1));
+    const pause = choose(PAUSE_MS[0], PAUSE_MS[1] + 1);
+    show(() => ({ doing: "pause", until: now() + pause, ...counted() }));
+    await sleep(pause);
   }
 }
 
@@ -527,6 +553,8 @@ async function walletAddress() {
 }
 
 async function main() {
+  // Colours and the panel, only in a terminal (see display.mjs). Null when off: then nothing changes.
+  const display = startDisplay();
   let options;
   try {
     options = optionsFrom(process.argv.slice(2));
@@ -581,7 +609,25 @@ async function main() {
     stop.requested = true;
     log("Ctrl+C: nothing new starts. If a run or a claim is going, it is left to end by itself, and then this stops.");
     for (const wake of wakers) wake();
+    try {
+      display?.update();
+    } catch {}
   });
+  // What the panel shows between runs and claims. A run or a claim this starts
+  // has the window, and its own panel, while it goes: it gets these facts for a
+  // line of its own (see alldayFacts in display.mjs).
+  const facts = {};
+  display?.setPanel((at) => alldayPanel({ ...facts, stopping: stop.requested }, at));
+  const handed = (script) => ({
+    run: script === "auto.mjs" ? facts.runs ?? null : null,
+    end: facts.end ?? null,
+    claims: facts.claims ?? null,
+    most: CLAIMS_A_DAY,
+    slot: facts.slot ?? null,
+    next: script === "auto.mjs" ? "a claim if the balance is spent, else the next run" : "the next run",
+  });
+  // With --plain, the runs and claims it starts are plain too.
+  const plain = process.argv.includes("--plain") ? ["--plain"] : [];
   const sleep = (ms) =>
     new Promise((done) => {
       if (stop.requested) return done();
@@ -594,11 +640,25 @@ async function main() {
       wakers.add(wake);
     });
   // A command it starts, in this window, with the lock's value so that it is let through.
+  // While it goes, the window and its panel are that command's (see display.mjs).
+  // The display catches its own errors; its calls here are guarded once more, so
+  // that none can stop a start or keep the end of one from being seen.
   const start = (script, args) =>
-    new Promise((done) => {
+    new Promise((resolve) => {
+      const done = (ended) => {
+        try {
+          display?.takeBack();
+        } catch {}
+        resolve(ended);
+      };
+      let panel = {}; // what the command's panel gets, with the display on (see alldayFacts in display.mjs)
+      try {
+        display?.handOver();
+        if (display) panel = { [ALLDAY_ENV]: JSON.stringify(handed(script)) };
+      } catch {}
       let child;
       try {
-        child = spawn(process.execPath, [projectFile(`scripts/${script}`), ...args], { stdio: "inherit", cwd: projectFile(""), env: { ...process.env, [LOCK_ENV]: lock.id } });
+        child = spawn(process.execPath, [projectFile(`scripts/${script}`), ...args, ...plain], { stdio: "inherit", cwd: projectFile(""), env: { ...process.env, [LOCK_ENV]: lock.id, ...panel } });
       } catch (error) {
         done({ code: null, signal: null, error: error.message });
         return;
@@ -628,6 +688,7 @@ async function main() {
         console.log("Start it from a terminal, or add --yes.");
         return false;
       }
+      display?.hold(); // no panel at the question
       const ask = createInterface({ input: process.stdin, output: process.stdout });
       const answer = await new Promise((reply) => {
         ask.on("SIGINT", () => reply("")); // Ctrl+C at the question means no
@@ -635,8 +696,15 @@ async function main() {
         ask.question("Type yes to start: ").then(reply, () => reply(""));
       });
       ask.close();
+      display?.release();
       return /^y(es)?$/i.test(String(answer).trim());
     },
+    show: display
+      ? (update) => {
+          Object.assign(facts, update);
+          display.update();
+        }
+      : undefined,
   };
 
   log("flop-testnet-toolkit all-day");

@@ -5,6 +5,8 @@
 //   npm run faucet:claim -- --minutes 720      try for longer (at most 720)
 //   npm run faucet:claim -- --nonce <number>   start from the nonce FLOP's
 //                                              CLI told you to retry with
+//   npm run faucet:claim -- --plain            no colours and no panel at the
+//                                              bottom of the window (see display.mjs)
 //
 // Stop it any time with Ctrl+C. It never claims twice: after an uncertain
 // result it only re-checks that same claim, as FLOP's CLI instructs.
@@ -26,6 +28,7 @@ import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
 import { chain, localDay, readAccount } from "./auto.mjs";
+import { claimPanel, screenText, startDisplay, takeAlldayFacts } from "./display.mjs";
 import { takeLock } from "./lock.mjs";
 
 const launcher = fileURLToPath(new URL("./flop.mjs", import.meta.url));
@@ -196,9 +199,17 @@ export async function balanceOf(address) {
 // the count of attempts and the last nonce sent, for the Ctrl+C message.
 // `attempt` asks the faucet once and `balance` reads the wallet's balance (or
 // null); they, `sleep`, `log`, `now` and `random` are the real ones unless a
-// test passes its own. Resolves to the exit code.
-export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonce }, attempt: ask = attempt, balance, sleep = pause, log = console.log, now = Date.now, random = Math.random }) {
+// test passes its own. `show(facts)`, if given, tells the terminal display
+// what is going on (facts() is called only then): it only reads, and nothing
+// here depends on it. Resolves to the exit code.
+export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonce }, attempt: ask = attempt, balance, sleep = pause, log = console.log, now = Date.now, random = Math.random, show }) {
   const deadline = now() + minutes * 60_000;
+  const tell = (facts) => {
+    if (!show) return;
+    try {
+      show(facts());
+    } catch {}
+  };
   const stamp = () => new Date(now()).toLocaleTimeString();
   state.tally ??= newTally();
   const heard = new Set(); // the faucet's answers already printed
@@ -207,6 +218,7 @@ export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonc
   try {
     let before = await balance(); // the balance before the first attempt
     log(`Trying FLOP's Testnet faucet for up to ${minutes} min${nonce ? `, starting with nonce ${nonce}` : ""}. Press Ctrl+C to stop.`);
+    tell(() => ({ doing: "start", tries: state.tries, deadline, minutes }));
 
     while (true) {
       // A payment that arrived since the last attempt ends the run here.
@@ -219,6 +231,7 @@ export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonc
       }
       state.tries += 1;
       const tries = state.tries;
+      tell(() => ({ doing: "asking", tries }));
       const { paid, result, text } = await ask(nonce);
 
       if (paid && result) {
@@ -338,6 +351,7 @@ export async function claim({ minutes, nonce, state = { tries: 0, lastSent: nonc
           ...(nonce ? [`  To carry on from here: ${npm} run faucet:claim -- --nonce ${nonce} --minutes 720`] : []),
         ]);
       }
+      tell(() => ({ doing: "waiting", tries, kind, answer: why, nextAt: now() + waitMs, asked: advised > 0 && kind !== "queued" ? advised : 0 }));
       log(`[${stamp()}] Attempt ${tries}: ${label}, ${why}${asked}. Next try in ${duration(waitMs / 1000)}.`);
       // The faucet's own words, the first time each is seen.
       const words = kind === "queued" ? "" : said(message);
@@ -371,6 +385,11 @@ export function logTo(file, print = console.log, now = Date.now) {
 }
 
 async function main() {
+  // Colours and the panel, only in a terminal (see display.mjs). Null when off: then nothing changes.
+  const display = startDisplay();
+  // What npm run allday tells this claim for its panel, read once and taken out
+  // of the environment before FLOP's CLI is started: it never reaches it.
+  const fromAllday = takeAlldayFacts();
   const minutes = option("--minutes", 360, 1, 720);
   const nonce = nonceOption(); // undefined: the CLI picks a fresh nonce and checks the faucet is open first
   // One command at a time (see lock.mjs).
@@ -381,7 +400,19 @@ async function main() {
   }
   process.on("exit", lock.release);
   const state = { tries: 0, lastSent: nonce, tally: newTally() };
-  const log = logTo(fileURLToPath(new URL("../claim.log", import.meta.url)));
+  // With the display on, the faucet's answers reach the terminal with their
+  // control characters shown as ? (see display.mjs); claim.log gets them as they came.
+  const log = logTo(fileURLToPath(new URL("../claim.log", import.meta.url)), display ? (line) => console.log(screenText(line)) : undefined);
+  // What the panel shows. A try holds up this process until FLOP's CLI has
+  // answered, so the panel is drawn at once before it.
+  const facts = { minutes, allday: fromAllday };
+  display?.setPanel((at) => claimPanel(facts, at));
+  const show = display
+    ? (update) => {
+        Object.assign(facts, update);
+        display.update({ atOnce: update.doing === "asking" });
+      }
+    : undefined;
   process.on("SIGINT", () => {
     log(`\nStopped by you after ${state.tries} attempt(s).`);
     if (state.tries >= 3) log(tallyLine(state.tries, state.tally));
@@ -393,7 +424,7 @@ async function main() {
     process.exit(130);
   });
   const address = await walletAddress();
-  process.exit(await claim({ minutes, nonce, state, log, balance: () => balanceOf(address) }));
+  process.exit(await claim({ minutes, nonce, state, log, balance: () => balanceOf(address), show }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
