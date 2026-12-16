@@ -41,8 +41,9 @@ export function sessionKey(value) {
   const text = String(value ?? "").replace(/^0x/i, "").toLowerCase();
   return /^[0-9a-f]{64}$/.test(text) ? text : null;
 }
-// The reply's length. FLOP's CLI gives a reply 60 seconds, and a slow miner
-// can need 40 of them for 256 tokens.
+// The reply's length. A slow miner can need 40 seconds for 256 tokens. FLOP's
+// CLI gave a reply 60 seconds up to 0.11.2, and from 0.12 gives it 255 when
+// the channel has at least 525 seconds left (see auto.mjs).
 export const REPLY_TOKENS = 256;
 
 // A short question for a session that carries no document. It is put together

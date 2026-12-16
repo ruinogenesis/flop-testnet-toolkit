@@ -43,6 +43,7 @@
 import { spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
@@ -54,21 +55,35 @@ import {
 } from "./scout.mjs";
 import { takeLock, writeResult } from "./lock.mjs";
 import { autoPanel, screenChunks, startDisplay, takeAlldayFacts } from "./display.mjs";
+import { cliResult, parseJson } from "./cli-json.mjs";
 
 // ---------- what the chain charges (measured on Testnet runtime 1014049, 7 Dec 2026) ----------
 
+// FLOP's CLI 0.12.2 also accepts runtime 1014057, which changes evidence
+// weights, block production and cooperative credit. Nothing in FLOP's packages
+// says what it charges for an open or a refund, so these two figures are to be
+// measured again once 1014057 is live; until then they are those of 1014049.
 export const OPEN_FEE = 0.01214; // FLOP to open with a signed offer, per 1x of fee level
 export const REFUND_FEE = 0.01403; // FLOP for the refund after a failed session, per 1x
-export const CLI_CEILING = 50; // FLOP's CLI refuses to open above this fee level, from runtime 1014049 on
+export const CLI_CEILING = 50; // FLOP's CLI refuses to open above this fee level, from runtime 1014049 on (CLI 0.12.2 included)
 export const OPEN_AT = 30; // a fee level at or below which a run opens straight away; --open-at raises it, up to 50
 const RISE = 1.033; // the fee level can grow by at most this factor each second
 const SETTLE_LAG = 8; // seconds a dip usually lasts before the climb starts
 
 // ---------- what the session asks ----------
 
-// A session sends one prompt and gets one reply. The reply stays short:
-// FLOP's CLI gives it 60 seconds, and a slow miner can need 40 of them for
-// 256 tokens. By default the prompt is a short question (see shortPrompt in
+// A session sends one prompt and gets one reply. The reply stays short: a
+// slow miner can need 40 seconds for 256 tokens. Up to CLI 0.11.2 FLOP's CLI
+// gave a reply 60 seconds; from 0.12 it gives a text turn 255 seconds when at
+// least 525 seconds of the channel are left (a channel of 1200 blocks has far
+// more at its one turn), and 60 seconds as before when less is left. Nothing
+// here waits on the turn by a clock of its own: a session's CLI is never
+// stopped (see launch), and the longest a session can take is set by the
+// channel's lifetime and its refund, not by the turn: a miner that doesn't
+// answer is now given up on after 255 seconds instead of 60, well within the
+// lifetime, and the escrow of a failed session comes back after it as
+// before. A slow reply that 0.11.2 cut off at 60 seconds can now still
+// settle. By default the prompt is a short question (see shortPrompt in
 // scout.mjs). Nothing from this project is ever sent: its text is public, so
 // it would tell the miner which program a wallet runs. With --prompt-file the
 // session has the model read part of a text file of your own and do one of
@@ -442,19 +457,8 @@ export async function minerSessions(miner, now) {
   return [...first, ...more.filter((c) => !seen.has(c.channelId))];
 }
 
-// The CLI prints one JSON object, possibly after notice lines.
-export function parseJson(output) {
-  const lines = String(output ?? "").split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!lines[i].trimStart().startsWith("{")) continue;
-    try {
-      return JSON.parse(lines.slice(i).join("\n"));
-    } catch {
-      // Not the start of the object; keep looking.
-    }
-  }
-  return undefined;
-}
+// The CLI prints one JSON object, with other lines before or after it: see cli-json.mjs.
+export { parseJson };
 
 // ---------- reading the chain (read-only, signs nothing) ----------
 
@@ -910,13 +914,52 @@ export async function findMiners({ amount, share = 0, sizing = plainSizing, head
 const projectFile = (relative) => fileURLToPath(new URL(`../${relative}`, import.meta.url));
 const launcher = projectFile("scripts/flop.mjs");
 
+// Whether FLOP's CLI and SDK are installed in the project folder `root` at the
+// versions package.json pins, read from their package.json files: nothing is
+// run. Null when they are, else what to tell the user, naming the package that
+// is not right. An install left from before an update, with another CLI, stops
+// a command before anything is spent; so does a package.json, the toolkit's or
+// an installed package's, that can't be read, with a line that says so.
+export function installProblem(root = projectFile("")) {
+  const fix = `Run: ${process.platform === "win32" ? "npm.cmd" : "npm"} ci --ignore-scripts`;
+  // A package.json file: { body } when read, { missing: true } when there is none, {} when it can't be read. A byte-order mark is allowed.
+  const json = (...parts) => {
+    try {
+      return { body: JSON.parse(readFileSync(join(root, ...parts), "utf8").replace(/^\uFEFF/, "")) };
+    } catch (error) {
+      return error?.code === "ENOENT" ? { missing: true } : {};
+    }
+  };
+  const what = { "@flop-labs/cli": "FLOP's CLI", "@flop-labs/sdk": "FLOP's SDK" };
+  if (!existsSync(join(root, "scripts", "flop.mjs")) || !existsSync(join(root, "node_modules", "@flop-labs", "cli", "dist", "cli.js"))) return `FLOP's CLI is not installed in this project. ${fix}`;
+  const own = json("package.json");
+  const ownRead = own.body !== null && typeof own.body === "object" && !Array.isArray(own.body);
+  const pins = (ownRead && own.body.dependencies !== null && typeof own.body.dependencies === "object" ? own.body.dependencies : null) ?? {};
+  // Why the pin of `name` doesn't match the version `found` in node_modules.
+  const mismatch = (name, found) => {
+    const pin = pins[name];
+    if (!ownRead) return `This toolkit's package.json could not be read, so the versions of FLOP's CLI and SDK it needs are not known, and nothing is started. Put package.json back as it came with the toolkit (git status shows whether it was changed), then ${fix}`;
+    if (typeof pin !== "string") return `This toolkit's package.json names no version of ${name}, so the version of ${what[name]} it needs is not known, and nothing is started. Put package.json back as it came with the toolkit (git status shows whether it was changed), then ${fix}`;
+    return `${what[name]} is not installed at the version this toolkit needs: node_modules holds ${name} ${clean(found, 30)}, and package.json pins ${clean(pin, 30)}. ${fix}`;
+  };
+  for (const name of ["@flop-labs/cli", "@flop-labs/sdk"]) {
+    const installed = json("node_modules", ...name.split("/"), "package.json");
+    if (installed.missing) return `${what[name]} is not installed in this project. ${fix}`;
+    const found = installed.body?.version;
+    if (typeof found !== "string" || !found) return `The version of ${what[name]} installed in node_modules could not be read from ${name}/package.json, so it is not known to be the one this toolkit needs, and nothing is started. ${fix}`;
+    if (found !== pins[name]) return mismatch(name, found);
+  }
+  return null;
+}
+
 // ---------- a miner's free capacity (read-only, signs nothing) ----------
 
 // Since Testnet runtime 1014049 every open reserves part of the miner's
 // calibrated rate, and the chain refuses an open that doesn't fit:
 // computeChannel.MinerCapacityFullyReserved. A refused open still pays its
 // fee, so FLOP's SDK reads the miner's capacity before an open, and so does
-// this. FLOP's CLI 0.11.2 doesn't, for an open with a signed offer.
+// this. FLOP's CLI doesn't, for an open with a signed offer: 0.11.2 didn't,
+// and 0.12.2, whose session command is the same, doesn't either.
 //
 // `room` is what the SDK reads, at the last finalized block: { fits, reason }.
 // This turns it into a plain answer: fits (true or false) and why not, or null
@@ -1036,14 +1079,24 @@ export function capacityReader({ file = projectFile("scripts/capacity.mjs"), tim
 // ---------- running FLOP's CLI through the launcher ----------
 
 
-// Runs `node scripts/flop.mjs <args>` and waits for it.
+// Runs `node scripts/flop.mjs <args>` and waits for it. Resolves to what it
+// printed, its exit code, and `exited`: whether it has ended.
 //   killAfterMs: only for wallet-free checks, which are safe to stop.
-//   A command with the wallet is never stopped. If it has printed its final
-//   result but hasn't exited after 30 seconds, this stops waiting and leaves it alone.
+//   A command with the wallet is never stopped. If it has printed what looks
+//   like its final result but hasn't exited 30 seconds later, this answers
+//   with `exited` false and what it printed so far, and goes on reading it:
+//   `ended` then resolves to the whole of it, as for a command that ended,
+//   once it has. Up to 0.4.13 this stopped reading it there, and a run went
+//   on as if it had ended. Nothing about a session may be concluded from it
+//   while it runs (see attempt).
 // The command runs apart from the terminal, so that Ctrl+C here can't cut a
 // session off half-way: on macOS and Linux in its own process group, on
 // Windows without a console of its own to receive the key press.
 export function launch(args, { echo, killAfterMs, file = launcher } = {}) {
+  let ended;
+  const end = new Promise((resolve) => {
+    ended = resolve;
+  });
   return new Promise((resolve) => {
     const started = Date.now();
     const apart = process.platform !== "win32";
@@ -1057,7 +1110,9 @@ export function launch(args, { echo, killAfterMs, file = launcher } = {}) {
       done = true;
       clearTimeout(killer);
       clearTimeout(lingering);
-      resolve({ code, stdout, stderr, seconds: (Date.now() - started) / 1000 });
+      const run = { code, stdout, stderr, seconds: (Date.now() - started) / 1000, exited: true };
+      ended(run);
+      resolve(run);
     };
     const killer = killAfterMs
       ? setTimeout(() => {
@@ -1071,13 +1126,10 @@ export function launch(args, { echo, killAfterMs, file = launcher } = {}) {
       : null;
     const sawResult = () => {
       if (killAfterMs || lingering) return;
-      const result = parseJson(stdout) ?? parseJson(stderr);
+      const result = cliResult({ stdout, stderr });
       if (result === undefined || (result.ok !== false && result.cooperative === undefined)) return;
       lingering = setTimeout(() => {
-        child.stdout.destroy();
-        child.stderr.destroy();
-        child.unref();
-        finish(result.ok === false ? 1 : 0);
+        if (!done) resolve({ code: null, stdout, stderr, seconds: (Date.now() - started) / 1000, exited: false, ended: end });
       }, 30_000);
     };
     // With the display on, what the CLI prints reaches the terminal with its control characters shown as ? (see display.mjs).
@@ -1152,6 +1204,61 @@ export const FAIL_SHARE = 0.1; // such failures may cost at most this share of t
 // limit up to 0.4.11, set when fees were near 1x: above about 10x no refunded
 // failure could pass that one.
 export const failLimit = (level) => Math.max(FAIL_COST, (OPEN_FEE + REFUND_FEE) * level * 1.5);
+// FLOP's CLI saying it doesn't support the network's runtime: with the code
+// RUNTIME_INCOMPATIBLE where a command reports its own code, and with these
+// words where `session run` reports it as SESSION_FAILED.
+export const TOO_OLD = /RUNTIME_INCOMPATIBLE|Unsupported runtime spec version/i;
+// The chain's words for an open it refused because the miner's capacity was full.
+export const REFUSED = /MinerCapacityFullyReserved|TooManyCapacityReservations|capacity reservations leave no room/i;
+// The most an open the chain refused may have cost for the run to go on: the
+// open at `level`, the highest fee level the run knows for it, and half as
+// much again. Never less than REFUSE_COST, the fixed limit up to 0.4.13: above
+// about 8x no refused open could pass that one, and one went on only as a
+// failed session that cost less than half the escrow.
+export const REFUSE_COST = 0.1;
+export const refuseLimit = (level) => Math.max(REFUSE_COST, OPEN_FEE * level * 1.5);
+// With half the escrow or more gone, FLOPScan is asked this many more times,
+// this far apart, before a refused open counts as one (see refusalCheck).
+export const CONFIRM_LOOKS = 6;
+export const CONFIRM_EVERY = 30_000;
+const CONFIRM_SPAN = `${(CONFIRM_LOOKS * CONFIRM_EVERY) / 60_000} minutes`;
+// Whether the chain's side agrees with FLOP's CLI, which said the chain
+// refused the open (see attempt), so that the run can take it for a refusal:
+// nothing locked, and only the open's fee gone. Every one of these has to
+// hold; when one doesn't, or can't be told, the outcome is unknown and the run
+// goes the careful way, as for any result it doesn't recognise.
+//   - The balance was read as the attempt began (`fresh`), not left from an
+//     earlier reading, and read again after it (`read`).
+//   - The wallet's nonce went up by exactly one: the chain took in one
+//     transaction of this wallet, the open, and a refused open is one.
+//   - What left the wallet (`spent`) is more than nothing, no more than
+//     refuseLimit at `feeLevel`, and less than the escrow (`amount`). A session
+//     whose escrow went into a channel costs the escrow and its fee, so a loss
+//     as large as the escrow is never taken for a refusal, whatever the level.
+//   - Where the open was seen landing (`landedAt`, the account read then), the
+//     balance showed the same then as after: the same nonce and the same loss.
+//     A grant, a refund or a transfer that reached the wallet between the two
+//     readings makes them differ.
+//   - FLOPScan shows no channel (`seen` null, or undefined where it didn't
+//     answer). With half the escrow or more gone, as a fee at a high level can
+//     come to with a small lock, the balance alone can't tell a refused open
+//     from a channel that paid part of it out: then FLOPScan has to have shown
+//     no channel each time it was asked over CONFIRM_SPAN (`confirmed`).
+// Returns { clean, why, limit }: `why` names the first that doesn't hold.
+export function refusalCheck({ fresh, read, before, after, landedAt, spent, amount, feeLevel, seen, confirmed }) {
+  const limit = refuseLimit(feeLevel);
+  const no = (why) => ({ clean: false, why, limit });
+  if (!fresh) return no("start");
+  if (!read) return no("unread");
+  if (after?.nonce !== before?.nonce + 1) return no("nonce");
+  if (!(spent > 1e-6)) return no("balance");
+  if (spent > limit) return no("over");
+  if (spent >= amount) return no("escrow");
+  if (landedAt && (landedAt.nonce !== before.nonce + 1 || Math.abs(before.free - landedAt.free - spent) > 2e-6)) return no("moved");
+  if (seen) return no("channel");
+  if (spent >= amount / 2 && confirmed !== true) return no("unsure");
+  return { clean: true, why: null, limit };
+}
 const START_WAITS = [5, 10, 20, 30, 45]; // seconds between tries of a start-up read that failed
 const FEED_MS = 180_000; // how long FLOP's whole offer feed is used again before it is read afresh
 // A duration for the plan: seconds when short, else minutes.
@@ -1204,6 +1311,7 @@ export async function watch(cfg, deps) {
     waitingSince: null, // since when the fee level has been fine but no miner fit the balance
     poor: new Map(), // miner -> until when it is left out of searches, after one found it without a good record or full
     refusals: 0, // opens the chain refused in this run because the miner's capacity was full
+    refuseCost: 0, // what they cost, in all
     failures: 0, // sessions that failed in this run with nothing left locked
     failCost: 0, // what they cost, in all
     startFree: 0, // the balance this run started with
@@ -1365,8 +1473,8 @@ export async function watch(cfg, deps) {
       if (!quiet && deps.capacity) log(room ? `  ${pick.name}: FLOP's node shows room for another channel` : `  ${pick.name}: FLOP's node didn't say whether it has room, so that check is skipped`);
       // Asked about what a session would lock, so an offer at the miner's minimum has to be there.
       const check = await deps.cliOffers(pick, sizeOf(pick).lock);
-      const text = `${check.stdout}\n${check.stderr}`;
-      if (/RUNTIME_INCOMPATIBLE/.test(text)) throw Object.assign(new Error("FLOP upgraded the network and this CLI is too old. Update the toolkit, then start again. Nothing was spent."), { fatal: true });
+      // FLOP's CLI reports a runtime it doesn't support on stderr. Its stdout carries the miners' offers, which are not read for this.
+      if (TOO_OLD.test(String(check.stderr ?? ""))) throw Object.assign(new Error("FLOP upgraded the network and this CLI is too old. Update the toolkit, then start again. Nothing was spent."), { fatal: true });
       const answer = parseJson(check.stdout);
       if (check.code === 0 && Array.isArray(answer?.offers)) {
         // FLOP's CLI has checked these offers' signatures and that they are unused, at a finalized
@@ -1463,10 +1571,12 @@ export async function watch(cfg, deps) {
   // What FLOPScan shows for the channel an attempt opened, in one look. It is
   // found by its ID when the CLI printed one, else as this wallet's newest
   // channel with this miner since the attempt began. Null if there is none.
-  // It throws if FLOPScan doesn't answer.
-  const channelOf = async (pick, startedAt, channel, tries = 2) => {
+  // It throws if FLOPScan doesn't answer, and with `strict` also when its
+  // answer holds no list of channels.
+  const channelOf = async (pick, startedAt, channel, tries = 2, strict = false) => {
     const id = HASH.test(String(channel ?? "")) ? String(channel).toLowerCase() : null;
     const body = await getJson(`${FLOPSCAN}/api/compute-channels?agent=${cfg.address}&limit=20`, { tries });
+    if (strict && !Array.isArray(body?.data)) throw new Error("FLOPScan's answer holds no list of channels");
     const mine = (Array.isArray(body?.data) ? body.data : [])
       .filter((c) => HASH.test(String(c?.channelId)) && c.agent === cfg.address && c.miner === pick.miner)
       .filter((c) => (id ? String(c.channelId).toLowerCase() === id : Number(c.openedAt) >= startedAt - 600_000)) // this PC's clock may be minutes off
@@ -1490,6 +1600,19 @@ export async function watch(cfg, deps) {
       await sleep(5000); // FLOPScan is a few seconds behind the chain
     }
     return undefined;
+  };
+  // Whether FLOPScan confirms that an attempt opened no channel: asked
+  // CONFIRM_LOOKS more times, CONFIRM_EVERY apart, it has to answer each time
+  // with a list of channels and show no such channel each time. A look that
+  // fails or is unclear, or that shows a channel, ends it unconfirmed.
+  // Resolves to { confirmed, seen }, `seen` as lookUp gives it.
+  const confirmNoChannel = async (pick, startedAt) => {
+    for (let i = 0; i < CONFIRM_LOOKS; i += 1) {
+      await sleep(CONFIRM_EVERY);
+      const seen = await channelOf(pick, startedAt, null, 2, true).catch(() => undefined);
+      if (seen !== null) return { confirmed: false, seen };
+    }
+    return { confirmed: true, seen: null };
   };
 
   // ---- watching the chain after FLOP's CLI ended without a clear result ----
@@ -1916,7 +2039,12 @@ export async function watch(cfg, deps) {
   async function attempt(pick, amount, level) {
     state.attempts += 1;
     // Read alongside the start, not before it: every second before the open lands costs about 3%.
-    const fresh = readAccount(node, cfg.address).catch(() => state.account);
+    // Where that read fails, the last reading stands in, and `freshStart` says so.
+    let freshStart = false;
+    const fresh = readAccount(node, cfg.address).then((account) => {
+      freshStart = true;
+      return account;
+    }).catch(() => state.account);
     const startedAt = now();
     const fromHead = headNow(); // about where the chain is as the attempt starts
     const asking = promptOf(pick, amount);
@@ -1927,6 +2055,7 @@ export async function watch(cfg, deps) {
     log(`Do not press Ctrl+C or close this window until it prints the result. That can take ${longest} minutes if the miner fails.`);
     show(() => ({ doing: "session", session: { n: state.done.length + 1, most, miner: pick.name, slug: pick.slug, amount, since: startedAt, longest } }));
     let landed = null; // when our open got into a block, seen as the account's nonce going up
+    let landedAt = null; // the account as read then
     let lastLevel = level;
     let highest = level; // the highest fee level read from the start until the open landed
     let running = true;
@@ -1939,6 +2068,7 @@ export async function watch(cfg, deps) {
           highest = Math.max(highest, current);
           if (account.nonce !== before.nonce) {
             landed = { seconds: (now() - startedAt) / 1000, level: lastLevel };
+            landedAt = account;
             return;
           }
           lastLevel = current;
@@ -1946,7 +2076,24 @@ export async function watch(cfg, deps) {
         await sleep(1000);
       }
     })();
-    const run = await session;
+    let run = await session;
+    // FLOP's CLI has printed what looks like its result and is still running 30 s later (see
+    // launch). Nothing is taken from what it printed until it has ended: what looks like its
+    // result can be words of FLOP's node that the node library logged on lines of their own,
+    // while the CLI is still at work on its open (see cli-json.mjs). Up to 0.4.13 the run took it
+    // there and then, so that such words could pass for "nothing was submitted" and the run open
+    // another session while this one's open was still to land. The CLI is waited for as long as a
+    // session can take; when it is still running then, the outcome is unknown (`hung`).
+    let hung = false;
+    if (run.exited === false) {
+      const until = startedAt + longest * 60_000;
+      log(`FLOP's CLI has printed what looks like its result and is still running. Nothing is taken from what it printed until it has ended: waiting for it, for up to about ${Math.max(1, Math.ceil((until - now()) / 60_000))} more minutes. Nothing else is opened meanwhile.`);
+      const whole = await Promise.race([run.ended, sleep(Math.max(0, until - now())).then(() => null)]);
+      if (whole) {
+        run = whole;
+        log("FLOP's CLI has ended.");
+      } else hung = true;
+    }
     running = false;
     show(() => ({ doing: "result" }));
     // The fee level as the CLI ends: a refund it got for a failed session landed just before.
@@ -1957,7 +2104,10 @@ export async function watch(cfg, deps) {
       log(`The open landed ${landed.seconds.toFixed(0)} s after starting, at a fee level near ${x(landed.level)}.`);
     }
 
-    const result = parseJson(run.stdout) ?? parseJson(run.stderr);
+    // The CLI's own result: the one object it printed, a settlement only from stdout (see cli-json.mjs).
+    // When that can't be told, or the CLI hasn't ended, `result` is undefined and the outcome unknown.
+    // The balance and nonce below are read after it has ended, or after the wait for it.
+    const result = hung ? undefined : cliResult(run);
     let after = before;
     let read = false; // whether the balance was read again after the attempt
     for (let i = 0; i < 5; i += 1) {
@@ -1980,9 +2130,17 @@ export async function watch(cfg, deps) {
       return { done: true, status: "settled", amount, fee, level, landed, miner: pick.miner, gn: done?.gn ?? null };
     }
 
+    // What the log shows of the CLI's words: its message, or what it printed on stderr when there is no result.
     const message = clean(result?.message ?? run.stderr, 300);
     const code = clean(result?.code, 40);
-    if (/RUNTIME_INCOMPATIBLE/.test(`${code} ${message}`)) {
+    // What the decisions below read: the message of the CLI's own result and nothing else, so
+    // that no other line it printed (a log line of the node library, a warning) can stand in for it.
+    const words = clean(typeof result?.message === "string" ? result.message : "", 300);
+    // FLOP's CLI doesn't support the network's runtime. `session run` reports that as
+    // SESSION_FAILED, in its own words, before anything is signed: nothing was spent when no
+    // channel is reported and the wallet's nonce and balance, read again, are as they were.
+    const tooOld = TOO_OLD.test(`${code} ${words}`);
+    if (tooOld && result?.ok === false && !result.channel && read && after.nonce === before.nonce && Math.abs(spent) < 1e-6) {
       log("FLOP upgraded the network and this CLI is too old. Update the toolkit. Nothing was spent.");
       return { done: true, status: "stopped", reason: "cli-too-old" };
     }
@@ -1991,12 +2149,13 @@ export async function watch(cfg, deps) {
     // It also includes a failure the CLI reports before any channel exists, such as a miner's
     // endpoint that answers with an error: FLOP's SDK reports an open it isn't sure about as
     // "outcome unknown" with the channel it expected, so a failure with no channel and no such
-    // doubt was never sent. The wallet's nonce, read again after the attempt, has to agree.
-    const overCeiling = /refused: chain fee multiplier/i.test(message);
-    const unclear = /unknown|reconcile|unconfirmed|recovery failed|in flight/i.test(message);
-    const ownFunds = /FundsUnavailable|Insufficient|Inability to pay|balance too low/i.test(message); // the wallet's fault, not a miner's
-    const saidSo = overCeiling || /no channel was submitted|nothing was submitted/i.test(message);
-    if (result?.ok === false && !result.channel && (saidSo || (read && !unclear && !ownFunds)) && Math.abs(spent) < 1e-6 && after.nonce === before.nonce) {
+    // doubt was never sent. The wallet's nonce and balance, read again after the attempt, have to
+    // agree: up to 0.4.13 the CLI's word was enough where it said so, even with the balance unread.
+    const overCeiling = /refused: chain fee multiplier/i.test(words);
+    const unclear = /unknown|reconcile|unconfirmed|recovery failed|in flight/i.test(words);
+    const ownFunds = /FundsUnavailable|Insufficient|Inability to pay|balance too low/i.test(words); // the wallet's fault, not a miner's
+    const saidSo = overCeiling || /no channel was submitted|nothing was submitted/i.test(words);
+    if (result?.ok === false && !result.channel && read && (saidSo || (!unclear && !ownFunds)) && Math.abs(spent) < 1e-6 && after.nonce === before.nonce) {
       log(`That attempt sent nothing and cost nothing (${message}).`);
       if (!overCeiling) state.cooling.set(pick.miner, now() + 600_000);
       if (state.attempts >= cfg.maxAttempts) {
@@ -2042,11 +2201,89 @@ export async function watch(cfg, deps) {
       }
     }
 
+    // The fee level for what this attempt may have cost: the highest the run knows for it: at the
+    // start, each reading until the open landed, and the one as the CLI ended, just after any
+    // refund. Where it has no reading for a fee that was paid (the open was not seen landing, or
+    // the level could not be read as the CLI ended), it takes what the level could have reached,
+    // as for the fee kept back at an open (worstLevel), not a lower guess.
+    const endLevel = await ending;
+    const feeLevel = Math.max(highest, endLevel ?? 0, landed && endLevel !== null ? 0 : worstLevel(highest, lagNow()));
+
+    // The chain refused the open because the miner's capacity filled up before it landed, and
+    // FLOP's CLI says so, with no channel. Then nothing is locked and only the open's fee was
+    // paid: a cost, but a known one, so the run goes on with other miners, as long as these
+    // refusals and the failed sessions below stay within FAIL_SHARE of the balance the run
+    // started with, together. It is taken for a refusal only when the chain's side agrees (see
+    // refusalCheck). When the two don't agree, or one of them can't be told, the run goes on as
+    // for any outcome it doesn't know: it watches the channel where the escrow may be out of the
+    // wallet, and stops.
+    // Where 0.4.13 went on after a refusal, this goes on the same way and says the same, now
+    // only once refusalCheck has passed: one that cost less than REFUSE_COST (and less than
+    // half the escrow) is reported here as a refusal, up to MAX_REFUSALS of them; one that cost
+    // more, up to half the escrow, goes on as a failed session that cost only fees (see feesOnly
+    // below), up to MAX_FAILURES. New is half the escrow or more, up to the escrow, as a fee at a
+    // high level comes to with a small lock: there 0.4.13 stopped, after watching the channel for
+    // its whole lifetime when the loss came to nine tenths of the escrow. Now, once FLOPScan has
+    // shown no channel each time it was asked over CONFIRM_SPAN, it is a refusal.
+    const says = result?.ok === false && !result.channel && REFUSED.test(words) && !unclear && !ownFunds;
+    let notRefusal = false; // FLOP's CLI said the chain refused the open, and the chain's side did not bear that out
+    let check = null; // what refusalCheck found, where FLOP's CLI said the chain refused the open
+    if (says) {
+      const facts = { fresh: freshStart, read, before, after, landedAt, spent, amount, feeLevel, seen, confirmed: false };
+      check = refusalCheck(facts);
+      if (check.why === "unsure") {
+        log(`FLOP's CLI says the chain refused the open, and FLOPScan shows no channel so far. With ${flop(spent)} of the ${flop(amount)} escrow gone, the balance alone can't show that no channel was opened, so FLOPScan is asked again every ${CONFIRM_EVERY / 1000} s for ${CONFIRM_SPAN}.`);
+        const looked = await confirmNoChannel(pick, startedAt);
+        seen = looked.seen;
+        check = refusalCheck({ ...facts, seen, confirmed: looked.confirmed });
+        log(looked.confirmed ? "FLOPScan showed no channel each time it was asked." : seen ? `FLOPScan now shows channel ${seen.channelId} as ${seen.status}.` : "FLOPScan did not answer clearly one of those times, so it is not confirmed that no channel was opened.");
+      }
+      // Between REFUSE_COST and half the escrow: the failed-session path below, as in 0.4.13.
+      const asFailure = check.clean && spent >= REFUSE_COST && spent < amount / 2;
+      if (check.clean && !asFailure) {
+        state.refusals += 1;
+        state.refuseCost += spent;
+        state.attempts -= 1; // counted on its own, not among the attempts that sent nothing
+        state.cooling.set(pick.miner, Infinity);
+        state.poor.set(pick.miner, Infinity);
+        log(`The chain refused the open: ${pick.name}'s capacity was fully booked by the time it landed. No channel was opened and nothing is locked. The open fee was ${flop(spent)}. Balance now ${flop(after.free)}.`);
+        const total = state.refuseCost + state.failCost;
+        const most = FAIL_SHARE * state.startFree;
+        if (total > most) {
+          log(`The opens the chain refused and the sessions that failed with their escrow back in this run, this one included, cost ${flop(total)} in fees in all: more than ${flop(most)}, a tenth of the balance it started with.`);
+          log("Stopping here so you can look before anything else is spent.");
+          return { done: true, status: "stopped", reason: FEES_STOP, spent, locked: false, channel: null, seen: null };
+        }
+        if (state.refusals >= MAX_REFUSALS) {
+          log(`Stopping: the chain has refused ${state.refusals} opens this way in this run.`);
+          return { done: true, status: "stopped", reason: "refused", spent };
+        }
+        log(`${pick.name} is left out for the rest of this run. Looking at the next miner.`);
+        return { done: false };
+      }
+    }
+    if (check && !check.clean) {
+      notRefusal = true;
+      const why = {
+        start: "the balance could not be read as the attempt began, so what the attempt cost is not known",
+        unread: "FLOP's node could not be read after the attempt, so what it cost, and whether the escrow left the wallet, are not known",
+        nonce: `the wallet's nonce went from ${before.nonce} to ${after.nonce}, and a refused open moves it by one`,
+        balance: "the balance did not go down, so something else reached the wallet meanwhile, and the balance can't show what the open cost",
+        over: `it cost ${flop(spent)}, more than an open at the highest fee level seen for it, ${x(feeLevel)}, explains: at most ${flop(check.limit)}`,
+        escrow: `it cost ${flop(spent)}, as much as the escrow of ${flop(amount)} or more, so it can't be told from a session whose escrow is locked in a channel`,
+        moved: "the balance changed again after the open landed, so what the open cost can't be told",
+        channel: `FLOPScan shows ${seen ? `channel ${seen.channelId} as ${seen.status}` : "a channel"}`,
+        unsure: `with half the escrow or more gone, FLOPScan has to show that no channel was opened each time it is asked over ${CONFIRM_SPAN}, and it did not`,
+      }[check.why];
+      // Where FLOPScan shows a channel, the lines below say so, as in 0.4.13.
+      if (check.why !== "channel") log(`FLOP's CLI says the chain refused the open (${code || "no code"}: ${message || "no message"}), but it is not taken for a refusal: ${why}.`);
+    }
+
     // A channel is open and FLOP's CLI is no longer there to see it settled, or the escrow
     // is out of the wallet and FLOPScan can't show the channel. The miner may still settle:
     // the channel is watched until it has, or until its time is up.
     if ((stillOpen(seen) || (!seen && spent > amount * 0.9)) && !(recovered && spent < amount / 2)) {
-      log(`FLOP's CLI ended before this session's outcome was known (${code || "no code"}: ${message || `exit ${run.code}`}).`);
+      log(hung ? "FLOP's CLI has not ended, so this session's outcome is not known from it." : `FLOP's CLI ended before this session's outcome was known (${code || "no code"}: ${message || `exit ${run.code}`}).`);
       log(`${seen ? `FLOPScan shows channel ${seen.channelId} as ${seen.status}` : "FLOPScan can't show the channel right now"}. ${spent > amount * 0.9 ? `The escrow of ${flop(amount)} is locked in it, not lost: the miner can still settle the session, and the escrow comes back if the channel is timed out.` : "The escrow is back in the wallet."}`);
       log(`Watching the channel for up to about ${minutesOf(WATCH_BLOCKS)} minutes from its open (its ${LIFETIME} blocks, and ${WATCH_BLOCKS - LIFETIME} more). Nothing else is opened meanwhile.`);
       show(() => {
@@ -2065,23 +2302,6 @@ export async function watch(cfg, deps) {
       if (seen && !stillOpen(seen)) cleared = true;
     }
 
-    // The chain refused the open because the miner's capacity filled up before it landed. Then no
-    // channel exists, nothing is locked and only the open fee was paid: that is a cost, but a small,
-    // known one, so the run goes on with other miners, up to MAX_REFUSALS times.
-    const refused = /MinerCapacityFullyReserved|TooManyCapacityReservations|capacity reservations leave no room/i.test(message);
-    if (refused && result?.ok === false && !result.channel && !seen && spent >= 0 && spent < Math.min(0.1, amount / 2)) {
-      state.refusals += 1;
-      state.attempts -= 1; // counted on its own, not among the attempts that sent nothing
-      state.cooling.set(pick.miner, Infinity);
-      state.poor.set(pick.miner, Infinity);
-      log(`The chain refused the open: ${pick.name}'s capacity was fully booked by the time it landed. No channel was opened and nothing is locked. The open fee was ${flop(spent)}. Balance now ${flop(after.free)}.`);
-      if (state.refusals >= MAX_REFUSALS) {
-        log(`Stopping: the chain has refused ${state.refusals} opens this way in this run.`);
-        return { done: true, status: "stopped", reason: "refused", spent };
-      }
-      log(`${pick.name} is left out for the rest of this run. Looking at the next miner.`);
-      return { done: false };
-    }
     const channelText = seen ? `channel ${seen.channelId}` : result?.channel ? `channel ${clean(result.channel, 70)}` : "a channel on-chain";
     // A session that failed with nothing left locked: the chain rejected the open, or the channel
     // opened, the miner failed, and FLOP's CLI got the escrow refunded before it ended (it waits for
@@ -2094,22 +2314,20 @@ export async function watch(cfg, deps) {
     const live = Boolean(seen) && /^(open|settl|pending)/i.test(seen.status); // still open, or paid out
     // A channel that existed has to be shown closed. After a watch, FLOPScan saying there is no such channel counts too: the open landed and the chain rejected it.
     const closed = seen ? recovered || !live : cleared && seen === null ? true : result?.channel ? recovered : true;
-    // What it may have cost, for the run to go on: see failLimit. The fee level is the highest the
-    // run knows for this session: at the start, each reading until the open landed, and the one as
-    // the CLI ended, just after any refund. Where it has no reading for a fee that was paid (the open
-    // was not seen landing, or the level could not be read as the CLI ended), it takes what the level
-    // could have reached, as for the fee kept back at an open (worstLevel), not a lower guess.
-    const endLevel = await ending;
-    const feeLevel = Math.max(highest, endLevel ?? 0, landed && endLevel !== null ? 0 : worstLevel(highest, lagNow()));
+    // What it may have cost, for the run to go on: see failLimit, at feeLevel (see above).
     // Less than half the escrow lost, a lost escrow can't explain the loss, and the CLI's confirmed
     // refund or FLOPScan's word is enough (closed). With half of it or more, as fees at a high level
     // can come to with a small lock, the balance can't tell a refund from a lost escrow: then both
     // have to say so, the CLI's confirmed refund and FLOPScan showing the channel closed unsettled.
     const back = spent < amount / 2 || (recovered && Boolean(seen) && !live);
-    const feesOnly = result?.ok === false && read && after.nonce !== before.nonce && (!unclear || cleared) && !ownFunds && closed && spent > -1e-6 && spent < failLimit(feeLevel) && back;
-    // Each such failure may cost more at high fee levels, so what they cost in all is limited too.
-    // One that would take that over FAIL_SHARE of the balance the run started with stops it below.
-    const failTotal = state.failCost + Math.max(0, spent);
+    // A refusal FLOP's CLI reported that the chain's side did not bear out is not one of these either,
+    // nor is a failure where the CLI says it doesn't support the network's runtime: the next attempt
+    // would fail the same way.
+    const feesOnly = result?.ok === false && read && after.nonce !== before.nonce && (!unclear || cleared) && !ownFunds && !notRefusal && !tooOld && closed && spent > -1e-6 && spent < failLimit(feeLevel) && back;
+    // Each such failure may cost more at high fee levels, so what they cost in all is limited too,
+    // with the opens the chain refused. One that would take that over FAIL_SHARE of the balance the
+    // run started with stops it below.
+    const failTotal = state.failCost + state.refuseCost + Math.max(0, spent);
     const failMost = FAIL_SHARE * state.startFree;
     if (feesOnly && failTotal <= failMost) {
       state.failures += 1;
@@ -2133,12 +2351,28 @@ export async function watch(cfg, deps) {
       log(`${pick.name} is left out for the rest of this run. Looking at the next miner.`);
       return { done: false };
     }
-    if (seen?.status === "settled" && Math.abs(seen.escrow - amount) < 0.011 && spent > amount * 0.9) {
+    if (!hung && seen?.status === "settled" && Math.abs(seen.escrow - amount) < 0.011 && spent > amount * 0.9) {
       const fee = spent - amount;
-      log(`SETTLED on-chain, though the CLI ended without saying so (${code || "no code"}: ${message || `exit ${run.code}`}).`);
+      // Reached where FLOP's CLI printed no result that could be read (none, more than one, or a
+      // crash), a failure, or a result that is not a cooperative settlement with a verified turn
+      // (which SETTLED above takes): the line says which, whatever else it printed.
+      const said = result === undefined ? "no result could be read from FLOP's CLI" : result.ok === false ? "FLOP's CLI reported a failure" : "FLOP's CLI's result shows no cooperative settlement with a verified turn";
+      log(`SETTLED on-chain, though ${said} (${code || "no code"}: ${message || `exit ${run.code}`}).`);
       log(`FLOPScan shows ${channelText} settled: ${flop(seen.escrow)} paid out. Fee paid: ${flop(Math.max(0, fee))}. Balance now ${flop(after.free)}.`);
       log(`Check it: ${FLOPSCAN}/account/${cfg.address}`);
       return { done: true, status: "settled", amount, fee, level, landed, miner: pick.miner, gn: seen.gn, seenOn: "flopscan" };
+    }
+    // FLOP's CLI is still running after the longest a session can take. Whatever the chain shows,
+    // the run goes no further: the CLI can still sign while it runs. main() waits for it to end
+    // before the run exits, and holds the lock meanwhile.
+    if (hung) {
+      log(`FLOP's CLI is still running, ${Math.round((now() - startedAt) / 60_000)} minutes after this session started, longer than a session can take. What it printed is not taken for its result.`);
+      if (seen) log(`FLOPScan shows ${channelText} as ${seen.status}.`);
+      else if (seen === null) log("FLOPScan shows no channel opened by this wallet with this miner since the attempt began.");
+      else log("FLOPScan did not answer, so the channel could not be looked up.");
+      log(read ? `${spent > 1e-6 ? `It has cost ${flop(spent)}${spent > amount * 0.9 ? `, the escrow of ${flop(amount)} included` : ""}.` : "The balance has not changed."} Balance now ${flop(after.free)}.` : `FLOP's node could not be read after the attempt, so what it cost, and whether the escrow of ${flop(amount)} left the wallet, are not known.`);
+      log("Stopping here so you can look before anything else is spent.");
+      return { done: true, status: "stopped", reason: "cli-running", spent, locked: true, channel: seen?.channelId ?? null, seen: seen?.status ?? null };
     }
     log(`The session did NOT settle (${code || "no code"}: ${message || `the CLI ended without a result, exit ${run.code}`}).`);
     const locked = !feesOnly && spent > amount * 0.9; // the escrow hasn't come back
@@ -2147,14 +2381,22 @@ export async function watch(cfg, deps) {
     else log("FLOPScan did not answer, so the channel could not be looked up.");
     if (locked) {
       log(`The escrow of ${flop(amount)} has not come back yet. It is locked in ${channelText}, not lost: it returns when the channel is refunded.`);
+      if (notRefusal && !seen) log("Or the chain refused the open, as FLOP's CLI said, and its fee came to that much: FLOPScan has shown no channel, and the balance alone can't tell the two apart.");
       log(`Fees so far: about ${flop(Math.max(0, spent - amount))}. Balance now ${flop(after.free)}.`);
+    } else if (!read) {
+      // Up to 0.4.13 this said the balance had not changed.
+      log(`FLOP's node could not be read after the attempt, so what it cost, and whether the escrow of ${flop(amount)} left the wallet, are not known.${result?.channel ? ` Channel ${clean(result.channel, 70)}.` : ""}`);
     } else {
       log(`${spent > 1e-6 ? `It cost ${flop(spent)} in fees.` : "The balance has not changed."} Balance now ${flop(after.free)}.${result?.channel ? ` Channel ${clean(result.channel, 70)}.` : ""}`);
     }
     if (result?.diagnostics?.recovery?.outcome) log(`The CLI's recovery: ${clean(result.diagnostics.recovery.code, 40)} (${clean(result.diagnostics.recovery.outcome, 20)}).`);
-    if (feesOnly) log(`The sessions of this run that failed with their escrow back, this one included, cost ${flop(failTotal)} in fees in all: more than ${flop(failMost)}, a tenth of the balance it started with.`);
+    if (feesOnly) log(`${state.refuseCost > 0 ? "The opens the chain refused and the sessions that failed with their escrow back in this run" : "The sessions of this run that failed with their escrow back"}, this one included, cost ${flop(failTotal)} in fees in all: more than ${flop(failMost)}, a tenth of the balance it started with.`);
+    if (tooOld) log("FLOP's CLI says it doesn't support the network's runtime: FLOP has upgraded the network and this CLI is too old. Update the toolkit before the next run.");
     log("Stopping here so you can look before anything else is spent.");
-    return { done: true, status: "stopped", reason: "failed", spent, locked: Boolean(locked), channel: seen?.channelId ?? result?.channel ?? null, seen: seen?.status ?? null };
+    // Its own reason where it is one of these two (see resultOf): the balance could not be read after
+    // the attempt, so FLOP may be locked; or the failures cost too much in all, with nothing locked.
+    const reason = !read ? "unread" : feesOnly ? FEES_STOP : "failed";
+    return { done: true, status: "stopped", reason, spent, locked: read ? Boolean(locked) : true, channel: seen?.channelId ?? result?.channel ?? null, seen: seen?.status ?? null };
   }
 }
 
@@ -2162,20 +2404,31 @@ export async function watch(cfg, deps) {
 
 // The reasons a run stops for, with exit 3, that leave nothing locked:
 // attempts that sent nothing, opens the chain refused for a full miner, and
-// sessions that failed with their escrow back in the wallet.
+// sessions that failed with their escrow back in the wallet. The all-day
+// command goes on after these, after a pause.
 export const NOTHING_LOCKED = ["attempts", "refused", "failures"];
+// A stop that leaves nothing locked as well, but that the all-day command does
+// not go on after: what the opens the chain refused and the sessions that
+// failed with their escrow back cost in fees came, together, to more than
+// FAIL_SHARE of the balance the run started with. Up to 0.4.13 its reason was
+// "failed", and its result said FLOP might be locked.
+export const FEES_STOP = "fees";
 
 // A run's exit code, and the result a run started by the all-day command
 // leaves in auto-result.json. Exit 0: it settled a session (or was a dry run);
 // 2: it spent nothing; 3: it stopped, for `reason`. `locked` is false only
 // when the run knows nothing is locked: it ended without stopping, or stopped
-// for one of NOTHING_LOCKED. Any other stop, or one it can't tell, counts as
-// FLOP locked or the outcome unclear.
+// for one of NOTHING_LOCKED or for FEES_STOP. Any other stop, or one it can't
+// tell, counts as FLOP locked or the outcome unclear: among them "failed",
+// "unread" (the balance could not be read after an attempt), "cli-running"
+// (a session's CLI had not ended after the longest a session can take) and
+// "cli-too-old".
 export function resultOf(outcome) {
   const status = typeof outcome?.status === "string" ? outcome.status : "unknown";
   const code = status === "settled" || status === "dry-run" ? 0 : ["no-dip", "declined", "spent"].includes(status) ? 2 : 3;
   const reason = code === 3 ? (typeof outcome?.reason === "string" && outcome.reason ? outcome.reason : "unknown") : null;
-  const locked = code === 3 && !(status === "stopped" && NOTHING_LOCKED.includes(reason) && outcome.locked !== true);
+  const nothing = (NOTHING_LOCKED.includes(reason) && outcome.locked !== true) || (reason === FEES_STOP && outcome.locked === false);
+  const locked = code === 3 && !(status === "stopped" && nothing);
   const settled = Number.isInteger(outcome?.count) && outcome.count > 0 ? outcome.count : 0;
   return { code, status, spent: outcome?.spent === true, settled, reason, locked };
 }
@@ -2221,8 +2474,8 @@ async function main() {
       display?.update();
     } catch {}
   };
-  const installed = ["node_modules/@flop-labs/cli/dist/cli.js", "node_modules/@flop-labs/sdk/package.json"].every((file) => existsSync(projectFile(file)));
-  if (!existsSync(launcher) || !installed) stop("FLOP's CLI is not installed in this project. Run: npm install --ignore-scripts");
+  const problem = installProblem();
+  if (problem) stop(problem);
   if (typeof WebSocket !== "function") stop("This needs Node.js 22 or newer.");
   // One command at a time (see lock.mjs). A dry run spends nothing and doesn't take the lock.
   const dryRun = process.argv.includes("--dry-run");
@@ -2313,6 +2566,29 @@ async function main() {
   const node = chain();
   const capacity = capacityReader();
   let sessionRunning = false;
+  let cliRunning = null; // the end of a session's CLI that has printed what looks like its result and runs on (see launch)
+  let cliSince = null; // when the last session started
+  // A session's CLI that is still running when the run is over (see attempt): the run waits for it
+  // to end before it exits, and holds the lock meanwhile, so that no other command of this toolkit
+  // starts in this folder while that CLI can still sign. It is not stopped: stopping it could cut
+  // off the refund it gets for a failed session, and on Windows it would reach only the launcher.
+  // The lines say what the user can do meanwhile. On Windows, closing the window ends this run, the
+  // launcher and the CLI together, and the next start replaces the lock this run leaves (lock.mjs).
+  // On macOS and Linux the CLI runs in a process group of its own (see launch) and may outlive the window.
+  const cliEnded = async () => {
+    if (!cliRunning) return;
+    const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+    const minutes = cliSince === null ? null : Math.max(1, Math.round((Date.now() - cliSince) / 60_000));
+    log(`FLOP's CLI of the last session is still running, and can still sign for that session. This run waits for it to end before it exits, and keeps the lock meanwhile, so that no other command of this toolkit starts.${minutes ? ` That session started ${minutes} minutes ago.` : ""} Nothing new is opened or started: this run is over, and only waits for the CLI. Ctrl+C doesn't end it.`);
+    log(
+      process.platform === "win32"
+        ? "You can leave this window open: the run exits by itself once the CLI has ended. Or you can close the window: that ends this run and FLOP's CLI with it, at once. Where the CLI was only closing its connection to FLOP's node, that costs nothing. Where it was still settling or refunding the session, that is cut off, and the escrow can stay locked in the session's channel."
+        : "Leave this window open until the CLI has ended: on macOS and Linux FLOP's CLI runs apart from this window, and may go on running after the window is closed, without the lock.",
+    );
+    log(`Before the next start, look this wallet up on FLOPScan, ${FLOPSCAN}/account/${address}, for a channel of the last session that is still open, and check the balance with ${npm} run balance. A window closed meanwhile leaves run.lock behind; the next start replaces it, since this run is no longer running.`);
+    await cliRunning;
+    log("FLOP's CLI has ended.");
+  };
   // What the panel shows: what the run has shown so far, and whether a session is in progress.
   const facts = { doing: "start", deadline, allday: fromAllday };
   display?.setPanel((at) => autoPanel({ ...facts, sessionRunning }, at));
@@ -2340,12 +2616,22 @@ async function main() {
     capacity,
     runSession: async (pick, amount, prompt) => {
       sessionRunning = true;
+      cliSince = Date.now();
       redraw();
-      try {
-        return await runSession(pick, amount, prompt);
-      } finally {
+      const over = () => {
         sessionRunning = false;
+        cliRunning = null;
         redraw();
+      };
+      try {
+        const run = await runSession(pick, amount, prompt);
+        // A CLI that runs on after what looks like its result (see launch) is a session in progress until it ends.
+        if (run.exited === false) cliRunning = run.ended.then(over);
+        else over();
+        return run;
+      } catch (error) {
+        over();
+        throw error;
       }
     },
     confirm: async () => {
@@ -2381,10 +2667,12 @@ async function main() {
     const result = resultOf(outcome);
     // For the all-day command: whether the balance is spent, and when it stopped, why and whether FLOP is locked.
     if (cfg.report) writeResult({ id: lock.id, at: Date.now(), ...result });
+    await cliEnded();
     process.exit(result.code);
   } catch (error) {
     node.close();
     log(`Stopped: ${error.message}`);
+    await cliEnded();
     process.exit(1);
   }
 }

@@ -10,6 +10,7 @@ import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
 import { colourOutput } from "./display.mjs";
+import { crashed, parseJson } from "./cli-json.mjs";
 
 colourOutput(); // in a terminal only, and not with --plain (see display.mjs)
 
@@ -42,22 +43,9 @@ const run = spawnSync(process.execPath, [launcher, "--network", "testnet", "bala
   encoding: "utf8",
 });
 
-// The CLI prints one JSON object (with --json), possibly after notice lines.
-function parseJson(output) {
-  const lines = String(output ?? "").split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!lines[i].trimStart().startsWith("{")) continue;
-    try {
-      return JSON.parse(lines.slice(i).join("\n"));
-    } catch {
-      // Not the start of the object; keep looking.
-    }
-  }
-  return undefined;
-}
-
+// The CLI prints one JSON object (with --json), with other lines before or after it: see cli-json.mjs.
 const text = run.stdout ?? "";
-const data = parseJson(text);
+const data = crashed(run.stderr) ? undefined : parseJson(text);
 if (run.status !== 0 || typeof data?.free !== "string") {
   stop(`Could not read the balance. The CLI said:\n${`${run.stderr ?? ""}\n${text}`.trim()}`);
 }

@@ -19,6 +19,15 @@
 // resultOf in auto.mjs). The all-day command claims from the faucet only when
 // it says the balance is spent, and goes on after an exit 3 only when it says
 // nothing is locked.
+//
+// A claim started by the all-day command leaves its result as well, in
+// claim-result.json: where the faucet's rate limit ended it, the time before
+// which it would not have asked again, whether the claim may still be in the
+// faucet's queue, and the counts its pauses had reached (see claim in
+// claim-faucet.mjs). The all-day command claims again after a claim that ended
+// without a payment only when such a stop left nothing in the queue, and no
+// sooner than that time; the claim it then starts reads the same file and goes
+// on at that pace.
 
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
@@ -28,6 +37,7 @@ import { clean } from "./scout.mjs";
 const projectFile = (relative) => fileURLToPath(new URL(`../${relative}`, import.meta.url));
 export const LOCK_FILE = projectFile("run.lock");
 export const RESULT_FILE = projectFile("auto-result.json");
+export const CLAIM_FILE = projectFile("claim-result.json");
 export const LOCK_ENV = "TOOLKIT_LOCK_ID";
 
 // Whether a process with this ID is running. EPERM: it is, under another user.
@@ -131,6 +141,23 @@ export function readResult(id, since, file = RESULT_FILE) {
     reason: clean(body.reason, 20) || null,
     locked: body.locked !== false,
   };
+}
+
+// The result of a claim the all-day command started with lock value `id`, at
+// time `since` or later, or null if there is none. `retryAt` is a time only
+// where the faucet's rate limit ended the claim, and `mayBePaid` false only
+// when the claim said so.
+export function readClaimResult(id, since, file = CLAIM_FILE) {
+  let body;
+  try {
+    body = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!body || typeof body !== "object" || body.id !== id || !(Number(body.at) >= since)) return null;
+  const count = (n) => (Number.isInteger(n) && n > 0 ? Math.min(n, 1000) : 0);
+  const retryAt = typeof body.retryAt === "number" && Number.isFinite(body.retryAt) && body.retryAt > 0 ? body.retryAt : null;
+  return { retryAt, mayBePaid: body.mayBePaid !== false, bare: count(body.bare), limits: count(body.limits) };
 }
 
 export function clearResult(file = RESULT_FILE) {

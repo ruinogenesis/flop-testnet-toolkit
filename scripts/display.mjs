@@ -275,6 +275,11 @@ export const screenText = guard((text) => (live && !broken ? String(text).replac
 // piece itself unless the display is on and `stream` is the terminal. A
 // character cut between two pieces waits for the rest of it; once the display
 // has turned itself off, what waited goes out with the next piece, as it came.
+// A carriage return right before a line feed only ends the line, so there it
+// goes through (up to 0.4.13 it showed as ?, at the end of each such line).
+// Any other carriage return could take the cursor back over a line, and is
+// shown as ?. One at the end of a piece waits to see what follows it.
+const ECHO_CONTROLS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/g;
 const wholeUpTo = (bytes) => {
   for (let back = 1; back <= Math.min(3, bytes.length); back += 1) {
     const byte = bytes[bytes.length - back];
@@ -287,17 +292,18 @@ const wholeUpTo = (bytes) => {
 export const screenChunks = guard((stream) => {
   if (!live || broken || !stream?.isTTY) return (chunk) => chunk;
   const decoder = new TextDecoder();
-  let waiting = null; // the start of a character cut off at the end of the last piece
+  let waiting = null; // the start of a character cut off at the end of the last piece, or a carriage return there
   return (chunk) => {
     try {
       if (broken && !waiting) return chunk;
-      if (typeof chunk === "string" && !waiting) return chunk.replace(CONTROLS, "?");
+      if (typeof chunk === "string" && !waiting && !chunk.endsWith("\r")) return chunk.replace(ECHO_CONTROLS, "?");
       const bytes = waiting ? Buffer.concat([waiting, Buffer.from(chunk)]) : Buffer.from(chunk);
       waiting = null;
       if (broken) return bytes;
-      const end = wholeUpTo(bytes);
+      let end = wholeUpTo(bytes);
+      if (end === bytes.length && end > 0 && bytes[end - 1] === 0x0d) end -= 1;
       if (end < bytes.length) waiting = bytes.subarray(end);
-      return decoder.decode(bytes.subarray(0, end)).replace(CONTROLS, "?");
+      return decoder.decode(bytes.subarray(0, end)).replace(ECHO_CONTROLS, "?");
     } catch {
       breakDown();
       return chunk;
@@ -764,6 +770,7 @@ export const alldayPanel = guard(function alldayPanel(f, now) {
     pause: [`run ${(f.runs ?? 0) + 1} starts${until}`, null],
     "after-stop": [`run ${(f.runs ?? 0) + 1} starts${until}, after a run that stopped with nothing locked`, "wait"],
     slot: [`claims when the next slot opens${until}`, "wait"],
+    rate: [`claims again${until}, as the faucet's rate limit allows`, "wait"],
     paused: [`settings.json says pause; it looks again${until}`, "wait"],
     starting: ["run 1 starts now", null],
   }[f.doing];

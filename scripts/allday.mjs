@@ -9,6 +9,11 @@
 // at random. So it goes on until its time is up.
 // After a claim is paid, no other claim starts until a run has settled a
 // session: a run that says the balance is still spent before that stops it.
+// A claim that ends without a payment stops it too, but for one that the
+// faucet's rate limit ended with nothing paid and no claim in the faucet's
+// queue: then it claims again, still within the 3 claims in any 24 hours, no
+// sooner than that claim would have asked again, and the new claim goes on at
+// the pace the last one had reached (see claim-faucet.mjs and lock.mjs).
 //
 // A run that stops with exit 3 stops it too, unless the run says it stopped
 // on attempts that sent nothing, opens the chain refused for a full miner, or
@@ -59,10 +64,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady } from "@polkadot/util-crypto";
-import { CLI_CEILING, NOTHING_LOCKED, OPEN_AT, localDay, plainText } from "./auto.mjs";
+import { CLI_CEILING, NOTHING_LOCKED, OPEN_AT, installProblem, localDay, plainText } from "./auto.mjs";
 import { balanceOf } from "./claim-faucet.mjs";
 import { ALLDAY_ENV, alldayPanel, startDisplay } from "./display.mjs";
-import { LOCK_ENV, clearResult, readResult, takeLock } from "./lock.mjs";
+import { LOCK_ENV, clearResult, readClaimResult, readResult, takeLock } from "./lock.mjs";
 import { FLOPSCAN, SS58, clean, getJson } from "./scout.mjs";
 
 const MINUTE = 60_000;
@@ -347,7 +352,8 @@ const how = (ended) => (ended.signal ? `ended by ${ended.signal}` : ended.error 
 // The all-day loop. `cfg`: { hours, run (the checked options), shareFolder }.
 // `deps` are the real ones in main() and fakes in the tests: runAuto(args)
 // and runClaim(args) start a command and resolve to { code, signal } when it
-// has ended; readResult(since), clearResult(); readGrants() is the one read
+// has ended; readResult(since), clearResult(); readClaimResult(since), what a
+// claim left (see lock.mjs), may be left out; readGrants() is the one read
 // of FLOPScan; claims is a claimStore; readSettings(); copyLogs(); readBalance();
 // confirm(); sleep(ms), which ends early once stop.requested is set by Ctrl+C;
 // now(), log(line), choose(min, max) for a whole number from min to max - 1.
@@ -416,6 +422,7 @@ export async function allday(cfg, deps) {
   show(() => ({ doing: "starting", end, runs: 0, most: CLAIMS_A_DAY, ...counted() }));
 
   let needClaim = false; // the last run said the balance is spent
+  let claimAfter = 0; // the faucet's rate limit ended the last claim: no claim starts before this time
   let unsettled = false; // a claim was paid and no run has settled a session since
   let quick = 0; // quick runs in a row with nothing settled
   let stopped = 0; // runs in a row that stopped with nothing locked
@@ -448,6 +455,14 @@ export async function allday(cfg, deps) {
     paused = false;
 
     if (needClaim) {
+      // The faucet's rate limit ended the last claim, with nothing paid and no claim in its queue:
+      // the next one starts no sooner than that one would have asked again.
+      if (claimAfter > now()) {
+        if (claimAfter > end - CLAIM_LEAST_MS) return over(`the balance is spent, and the faucet's rate limit leaves the next claim until about ${when(claimAfter)}, too close to this command's end`);
+        show(() => ({ doing: "rate", until: claimAfter, ...counted() }));
+        await sleep(claimAfter - now());
+        continue;
+      }
       const opens = nextSlot(claims, now());
       if (opens > now()) {
         const wake = opens + choose(SLOT_MS[0], SLOT_MS[1] + 1);
@@ -467,10 +482,19 @@ export async function allday(cfg, deps) {
       log(`The balance is spent. Claiming from the faucet: npm run faucet:claim. Claim ${recentCount(claims, now())} of at most ${CLAIMS_A_DAY} in 24 hours.`);
       show(() => ({ doing: "claim", ...counted() }));
       const minutes = Math.min(360, Math.floor((end - now()) / MINUTE));
+      const claimed = now();
       const ended = await deps.runClaim(["--minutes", String(minutes)]);
       copy();
       if (stop.requested || ended.code === 130) return interrupted();
-      if (ended.code !== 0) return halt(`the claim ended without a payment (${how(ended)}). See claim.log. No other claim is made`);
+      if (ended.code !== 0) {
+        // Only a claim that the faucet's rate limit ended, with nothing paid and nothing in the
+        // faucet's queue, is made again, once that claim's pace allows. Anything else stops it.
+        const told = ended.signal ? null : (deps.readClaimResult?.(claimed) ?? null);
+        if (!(told?.retryAt > 0 && told.mayBePaid === false)) return halt(`the claim ended without a payment (${how(ended)}). See claim.log. No other claim is made`);
+        claimAfter = told.retryAt;
+        log(`The faucet's rate limit ended the claim, with nothing paid and no claim in its queue. The next claim starts at about ${when(claimAfter)}, no sooner, and asks at the pace the last one had reached.`);
+        continue;
+      }
       log("The claim was paid. The next run starts after a pause.");
       needClaim = false;
       unsettled = true;
@@ -577,8 +601,8 @@ async function main() {
     if (problem) quit(problem);
     shareFolder = realpathSync.native(options.shareFolder);
   }
-  const installed = ["scripts/flop.mjs", "node_modules/@flop-labs/cli/dist/cli.js", "node_modules/@flop-labs/sdk/package.json"].every((file) => existsSync(projectFile(file)));
-  if (!installed) quit("FLOP's CLI is not installed in this project. Run: npm install --ignore-scripts");
+  const problem = installProblem(); // FLOP's CLI and SDK installed at the pinned versions (see auto.mjs)
+  if (problem) quit(problem);
 
   // One command at a time (see lock.mjs). The runs and claims it starts are let through.
   const lock = takeLock("allday", { log: (line) => console.log(line) });
@@ -676,6 +700,7 @@ async function main() {
     runAuto: (args) => start("auto.mjs", args),
     runClaim: (args) => start("claim-faucet.mjs", args),
     readResult: (since) => readResult(lock.id, since),
+    readClaimResult: (since) => readClaimResult(lock.id, since),
     clearResult: () => clearResult(),
     readGrants: () => getJson(`${FLOPSCAN}/api/accounts/${address}/transactions?limit=40`, { tries: 3 }),
     readBalance: () => balanceOf(address),
